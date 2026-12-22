@@ -1,0 +1,253 @@
+<#
+.SYNOPSIS
+    Uninstalls Desktop Guardian Windows services cleanly.
+
+.DESCRIPTION
+    Phase 3 uninstaller supporting -DryRun and proper quoting for paths
+    containing spaces. Verifies the HMAC-signed persisted stand-down.json
+    (mode = "uninstall", unexpired) before stopping DesktopGuardianWatchdog
+    first, then DesktopGuardianService, and deleting both services.
+
+    Optionally strips the managed hosts block (with ipconfig /flushdns),
+    removes managed browser DoH policy values, and deletes the data directory.
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = "C:\Program Files\Desktop Guardian",
+    [string]$DataDir = "C:\ProgramData\DesktopGuardian",
+    [switch]$RemoveManagedHosts,
+    [switch]$RemoveDoHPolicies,
+    [switch]$RemoveData,
+    [switch]$SkipStandDownCheck,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$ServiceName = "DesktopGuardianService"
+$WatchdogName = "DesktopGuardianWatchdog"
+$KeyPath = Join-Path $DataDir "guard.key"
+$StandDownPath = Join-Path $DataDir "stand-down.json"
+$HostsPath = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
+$ClientExe = Join-Path $InstallDir "guard-client.exe"
+
+$BeginMarker = "# BEGIN DESKTOP-GUARDIAN MANAGED BLOCK"
+$EndMarker = "# END DESKTOP-GUARDIAN MANAGED BLOCK"
+
+function Test-ConstantTimeEqual {
+    param([string]$Left, [string]$Right)
+    $a = [System.Text.Encoding]::ASCII.GetBytes($Left.ToLowerInvariant())
+    $b = [System.Text.Encoding]::ASCII.GetBytes($Right.ToLowerInvariant())
+    if ($a.Length -ne $b.Length) {
+        return $false
+    }
+    $diff = 0
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        $diff = $diff -bor ($a[$i] -bxor $b[$i])
+    }
+    return ($diff -eq 0)
+}
+
+function ConvertFrom-HexString {
+    param([string]$Hex)
+    $clean = $Hex.Trim()
+    if ($clean.Length % 2 -ne 0) {
+        throw "Invalid hex string length."
+    }
+    $bytes = New-Object byte[] ($clean.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [Convert]::ToByte($clean.Substring($i * 2, 2), 16)
+    }
+    return $bytes
+}
+
+function Test-UninstallStandDown {
+    if (-not (Test-Path -LiteralPath $StandDownPath)) {
+        return @{ Valid = $false; Reason = "stand-down.json not found at `"$StandDownPath`"" }
+    }
+    if (-not (Test-Path -LiteralPath $KeyPath)) {
+        return @{ Valid = $false; Reason = "guard.key not found at `"$KeyPath`"" }
+    }
+
+    try {
+        $keyBytes = ConvertFrom-HexString -Hex ([System.IO.File]::ReadAllText($KeyPath))
+        $envObj = [System.IO.File]::ReadAllText($StandDownPath) | ConvertFrom-Json
+        $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes([string]$envObj.payload_json)
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$keyBytes)
+        try {
+            $computed = ([System.BitConverter]::ToString($hmac.ComputeHash($payloadBytes))).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $hmac.Dispose()
+        }
+
+        if (-not (Test-ConstantTimeEqual -Left $computed -Right ([string]$envObj.hmac))) {
+            return @{ Valid = $false; Reason = "HMAC-SHA256 verification failed for `"$StandDownPath`"" }
+        }
+
+        $state = ([string]$envObj.payload_json) | ConvertFrom-Json
+        if ($state.mode -ne "uninstall") {
+            return @{ Valid = $false; Reason = "stand-down mode is '$($state.mode)', expected 'uninstall'" }
+        }
+
+        $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        if ($nowUnix -lt [int64]$state.issued_at -or $nowUnix -ge [int64]$state.expires_at) {
+            return @{ Valid = $false; Reason = "uninstall stand-down expired at $($state.expires_at) (now=$nowUnix)" }
+        }
+
+        return @{ Valid = $true; Reason = "verified (nonce=$($state.nonce), expires_at=$($state.expires_at))" }
+    } catch {
+        return @{ Valid = $false; Reason = "error verifying stand-down state: $($_.Exception.Message)" }
+    }
+}
+
+function Invoke-Step {
+    param(
+        [string]$Description,
+        [string]$DisplayCommand,
+        [scriptblock]$Action
+    )
+    if ($DryRun) {
+        Write-Host "[DryRun] $Description"
+        if (-not [string]::IsNullOrWhiteSpace($DisplayCommand)) {
+            Write-Host "         $DisplayCommand"
+        }
+    } else {
+        Write-Host "[Uninstall] $Description"
+        & $Action
+    }
+}
+
+function Assert-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Real uninstallation requires an elevated Administrator PowerShell. Re-run with -DryRun to preview safely."
+    }
+}
+
+Write-Host "Desktop Guardian Uninstaller (Phase 3)"
+Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
+Write-Host "  Install dir:  `"$InstallDir`""
+Write-Host "  Data dir:     `"$DataDir`""
+Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
+Write-Host "  DoH policies: cleanup=$RemoveDoHPolicies"
+Write-Host "  Remove data:  $RemoveData"
+Write-Host ""
+
+$sdStatus = Test-UninstallStandDown
+if ($DryRun) {
+    Write-Host "[DryRun] Verify HMAC-signed stand-down.json (`"$StandDownPath`")"
+    Write-Host "         Current check: valid=$($sdStatus.Valid) ($($sdStatus.Reason))"
+    if (-not $sdStatus.Valid) {
+        Write-Host "         Generate one first with: `"$ClientExe`" uninstall-token"
+    }
+} else {
+    Assert-Administrator
+    if (-not $SkipStandDownCheck -and -not $sdStatus.Valid) {
+        throw "Cannot uninstall: $($sdStatus.Reason). Run `"$ClientExe`" uninstall-token first (or pass -SkipStandDownCheck for non-hardened dev cleanup)."
+    }
+    if ($sdStatus.Valid) {
+        Write-Host "[Uninstall] Stand-down verified: $($sdStatus.Reason)"
+    } else {
+        Write-Warning "Proceeding without verified stand-down (-SkipStandDownCheck): $($sdStatus.Reason)"
+    }
+}
+
+# Stop watchdog FIRST so it never restarts the main service during teardown.
+Invoke-Step `
+    -Description "Stop companion watchdog service ($WatchdogName)" `
+    -DisplayCommand "sc.exe stop `"$WatchdogName`"" `
+    -Action {
+        & sc.exe query $WatchdogName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & sc.exe stop $WatchdogName *> $null
+            Start-Sleep -Seconds 2
+        }
+    }
+
+Invoke-Step `
+    -Description "Stop main service ($ServiceName)" `
+    -DisplayCommand "sc.exe stop `"$ServiceName`"" `
+    -Action {
+        & sc.exe query $ServiceName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & sc.exe stop $ServiceName *> $null
+            Start-Sleep -Seconds 2
+        }
+    }
+
+Invoke-Step `
+    -Description "Delete Windows services ($WatchdogName, $ServiceName)" `
+    -DisplayCommand "sc.exe delete `"$WatchdogName`"; sc.exe delete `"$ServiceName`"" `
+    -Action {
+        & sc.exe query $WatchdogName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & sc.exe delete $WatchdogName
+        }
+        & sc.exe query $ServiceName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & sc.exe delete $ServiceName
+        }
+    }
+
+if ($RemoveManagedHosts) {
+    Invoke-Step `
+        -Description "Strip Desktop Guardian managed block from hosts and flush DNS" `
+        -DisplayCommand "Remove section [$BeginMarker .. $EndMarker] from `"$HostsPath`"; ipconfig /flushdns" `
+        -Action {
+            if (Test-Path -LiteralPath $HostsPath) {
+                $lines = [System.IO.File]::ReadAllLines($HostsPath)
+                $kept = New-Object System.Collections.Generic.List[string]
+                $inManaged = $false
+                foreach ($line in $lines) {
+                    $trim = $line.Trim()
+                    if ($trim -eq $BeginMarker) { $inManaged = $true; continue }
+                    if ($trim -eq $EndMarker) { $inManaged = $false; continue }
+                    if (-not $inManaged) { [void]$kept.Add($line) }
+                }
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllLines($HostsPath, $kept.ToArray(), $utf8NoBom)
+                & ipconfig /flushdns | Out-Null
+            }
+        }
+}
+
+if ($RemoveDoHPolicies) {
+    $PolicyTargets = @(
+        @{ Path = "HKLM:\SOFTWARE\Policies\Google\Chrome"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Vivaldi"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Enabled" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Locked" }
+    )
+    Invoke-Step `
+        -Description "Remove managed browser DoH policy values from HKLM" `
+        -DisplayCommand "Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi, Firefox (Enabled, Locked)" `
+        -Action {
+            foreach ($item in $PolicyTargets) {
+                if (Test-Path -LiteralPath $item.Path) {
+                    Remove-ItemProperty -LiteralPath $item.Path -Name $item.Name -ErrorAction SilentlyContinue
+                }
+            }
+        }
+}
+
+if ($RemoveData) {
+    Invoke-Step `
+        -Description "Remove data directory (keys, backups, stand-down state, logs)" `
+        -DisplayCommand "Remove-Item -Recurse -Force -LiteralPath `"$DataDir`"" `
+        -Action {
+            if (Test-Path -LiteralPath $DataDir) {
+                Remove-Item -Recurse -Force -LiteralPath $DataDir
+            }
+        }
+}
+
+Write-Host ""
+if ($DryRun) {
+    Write-Host "Dry-run complete. No services, files, or registry keys were modified."
+} else {
+    Write-Host "Uninstall complete."
+}

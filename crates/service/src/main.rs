@@ -2,8 +2,8 @@ mod doh_policy;
 mod hosts_manager;
 mod steam_watcher;
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,15 +21,53 @@ use shared::ipc::{
 };
 use shared::pipe::{run_pipe_server, wake_pipe_server};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
+use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
 
 const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
 const MAX_PAUSE_MINUTES: u32 = 24 * 60;
 const DEFAULT_CHECK_INTERVAL_SECS: u64 = 30;
 const DEFAULT_STEAM_INTERVAL_SECS: u64 = 10;
+const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MB simple rotation
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PIPE: OnceLock<Mutex<String>> = OnceLock::new();
+static LOG_FILE: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+#[cfg(windows)]
+static SERVICE_CONFIG: OnceLock<ServiceConfig> = OnceLock::new();
+
+fn log_line(msg: &str) {
+    let ts = unix_now_secs();
+    if let Some(lock) = LOG_FILE.get() {
+        if let Ok(path) = lock.lock() {
+            if let Ok(meta) = fs::metadata(&*path) {
+                if meta.len() > MAX_LOG_BYTES {
+                    let prev = path.with_extension("log.1");
+                    let _ = fs::remove_file(&prev);
+                    let _ = fs::rename(&*path, prev);
+                }
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&*path) {
+                let _ = writeln!(f, "[{ts}] {msg}");
+            }
+        }
+    } else {
+        println!("{msg}");
+    }
+}
+
+fn log_error(msg: &str) {
+    let ts = unix_now_secs();
+    if let Some(lock) = LOG_FILE.get() {
+        if let Ok(path) = lock.lock() {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&*path) {
+                let _ = writeln!(f, "[{ts}] ERROR: {msg}");
+            }
+        }
+    } else {
+        eprintln!("{msg}");
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
@@ -42,8 +80,10 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     1
 }
 
+#[derive(Clone)]
 struct ServiceConfig {
     console: bool,
+    service: bool,
     pipe_name: String,
     data_dir: PathBuf,
     enforce: bool,
@@ -56,8 +96,9 @@ struct ServiceConfig {
 
 fn parse_args() -> Result<ServiceConfig, String> {
     let mut console = false;
+    let mut service = false;
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
-    let mut data_dir = PathBuf::from("dev-data");
+    let mut data_dir: Option<PathBuf> = None;
     let mut enforce = false;
     let mut hosts_file: Option<PathBuf> = None;
     let mut doh_hkcu_prefix: Option<String> = None;
@@ -69,6 +110,7 @@ fn parse_args() -> Result<ServiceConfig, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--console" => console = true,
+            "--service" => service = true,
             "--enforce" => enforce = true,
             "--no-flush-dns" => flush_dns = false,
             "--pipe" => {
@@ -81,7 +123,7 @@ fn parse_args() -> Result<ServiceConfig, String> {
                 let val = args
                     .next()
                     .ok_or_else(|| "--data-dir requires a directory path".to_string())?;
-                data_dir = PathBuf::from(val);
+                data_dir = Some(PathBuf::from(val));
             }
             "--hosts-file" => {
                 let val = args
@@ -128,10 +170,23 @@ fn parse_args() -> Result<ServiceConfig, String> {
         }
     }
 
+    if console && service {
+        return Err("cannot specify both --console and --service".to_string());
+    }
+
+    let resolved_data_dir = data_dir.unwrap_or_else(|| {
+        if service {
+            default_service_data_dir()
+        } else {
+            PathBuf::from("dev-data")
+        }
+    });
+
     Ok(ServiceConfig {
         console,
+        service,
         pipe_name,
-        data_dir,
+        data_dir: resolved_data_dir,
         enforce,
         hosts_file,
         doh_hkcu_prefix,
@@ -145,21 +200,21 @@ fn print_usage() {
     println!("guard-service (Desktop Guardian)");
     println!("Usage:");
     println!("  guard-service --console [OPTIONS]");
+    println!("  guard-service --service [OPTIONS]   (invoked by Windows SCM)");
     println!();
     println!("Options:");
     println!("  --pipe <name>               Named Pipe path (default: {DEFAULT_PIPE_NAME})");
-    println!("  --data-dir <path>           State/key directory (default: dev-data)");
+    println!("  --data-dir <path>           State/key directory (console: dev-data, service: %ProgramData%\\DesktopGuardian)");
     println!("  --enforce                   Enable live Windows hosts + HKLM DoH policy enforcement");
     println!("  --hosts-file <path>         Override hosts target path (enables live hosts patching for that file)");
     println!("  --doh-hkcu-prefix <prefix>  Enable live DoH policy writes under HKCU\\<prefix> (safe testing)");
     println!("  --no-flush-dns              Skip running 'ipconfig /flushdns' after hosts updates");
     println!("  --check-interval <secs>     Integrity check interval (default: {DEFAULT_CHECK_INTERVAL_SECS})");
     println!("  --steam-interval <secs>     Steam watcher poll interval (default: {DEFAULT_STEAM_INTERVAL_SECS})");
-    println!();
-    println!("Note: Windows Service registration mode is implemented in Phase 3.");
 }
 
 struct GuardState {
+    is_service: bool,
     data_dir: PathBuf,
     key: [u8; 32],
     config: BlocklistConfig,
@@ -201,6 +256,7 @@ impl GuardState {
         };
 
         Ok(Self {
+            is_service: cfg.service,
             data_dir: cfg.data_dir.clone(),
             key,
             config,
@@ -218,15 +274,25 @@ impl GuardState {
     fn mode_label(&self) -> (&'static str, bool) {
         let hosts_live = self.hosts.mode() == HostsMode::Live;
         let doh_live = !matches!(self.doh.mode(), DohMode::DryRun);
-        match (hosts_live, doh_live) {
-            (false, false) => ("console-dry-run", true),
-            (true, true) => match self.doh.mode() {
+        let prefix = if self.is_service { "service" } else { "console" };
+        match (hosts_live, doh_live, prefix) {
+            (false, false, "service") => ("service-dry-run", true),
+            (false, false, _) => ("console-dry-run", true),
+            (true, true, "service") => match self.doh.mode() {
+                DohMode::Live {
+                    hive: RegistryHive::LocalMachine,
+                    ..
+                } => ("service-enforce", false),
+                _ => ("service-custom-live", false),
+            },
+            (true, true, _) => match self.doh.mode() {
                 DohMode::Live {
                     hive: RegistryHive::LocalMachine,
                     ..
                 } => ("console-enforce", false),
                 _ => ("console-custom-live", false),
             },
+            (_, _, "service") => ("service-custom-live", false),
             _ => ("console-custom-live", false),
         }
     }
@@ -315,12 +381,13 @@ impl GuardState {
             &self.config.blocked_domains
         };
         match self.hosts.apply(&self.key, target_domains) {
-            Ok(res) => match res {
-                hosts_manager::HostsSyncResult::Unchanged => {}
-                other => println!("[hosts] {}", other.summary()),
-            },
+            Ok(hosts_manager::HostsSyncResult::Unchanged) => {}
+            Ok(other) => log_line(&format!("[hosts] {}", other.summary())),
             Err(e) => {
-                eprintln!("[hosts] Error updating {}: {e}", self.hosts.hosts_path().display());
+                log_error(&format!(
+                    "[hosts] Error updating {}: {e}",
+                    self.hosts.hosts_path().display()
+                ));
             }
         }
     }
@@ -328,18 +395,13 @@ impl GuardState {
     fn sync_doh(&mut self, paused: bool) {
         let report = self.doh.check_and_enforce(paused);
         if !report.dry_run && (!report.updated.is_empty() || !report.errors.is_empty()) {
-            println!("[doh] {}", report.summary());
+            log_line(&format!("[doh] {}", report.summary()));
             for err in &report.errors {
-                eprintln!("[doh] {err}");
+                log_error(&format!("[doh] {err}"));
             }
         }
     }
 
-    /// Runs a single integrity verification pass:
-    /// 1. Checks HMAC integrity of `blocklist.json`, restoring from
-    ///    `blocklist.backup.json` if missing or tampered.
-    /// 2. Detects pause expiry and clears `paused_until`.
-    /// 3. Reconciles `hosts` managed block and browser DoH policies.
     fn run_integrity_check(&mut self) {
         let now = unix_now_secs();
         self.last_integrity_check = Some(now);
@@ -354,23 +416,22 @@ impl GuardState {
                 self.config_hmac_valid = true;
             }
             ConfigCheck::RestoredFromBackup(cfg) => {
-                println!("[integrity] Restored blocklist.json from HMAC-verified backup.");
+                log_line("[integrity] Restored blocklist.json from HMAC-verified backup.");
                 self.config = cfg;
                 self.config_hmac_valid = true;
             }
             ConfigCheck::Invalid(msg) => {
-                eprintln!("[integrity] Config integrity check failed: {msg}");
+                log_error(&format!("[integrity] Config integrity check failed: {msg}"));
                 self.config_hmac_valid = false;
             }
         }
 
-        // Clear expired pause window automatically and re-enforce.
         if let Some(until) = self.config.paused_until {
             if now >= until {
-                println!("[integrity] Pause window expired; resuming enforcement.");
+                log_line("[integrity] Pause window expired; resuming enforcement.");
                 self.config.paused_until = None;
                 if let Err(e) = self.save_config() {
-                    eprintln!("[integrity] Failed to persist pause expiry: {e}");
+                    log_error(&format!("[integrity] Failed to persist pause expiry: {e}"));
                 }
             }
         }
@@ -386,14 +447,14 @@ impl GuardState {
             Ok(SteamPollEvent::Started { outcome, .. })
             | Ok(SteamPollEvent::PidsChanged { outcome, .. }) => {
                 let SteamPolicyOutcome::Observed { message } = outcome;
-                println!("[steam] {message}");
+                log_line(&format!("[steam] {message}"));
             }
             Ok(SteamPollEvent::Stopped) => {
-                println!("[steam] steam.exe exited.");
+                log_line("[steam] steam.exe exited.");
             }
             Ok(SteamPollEvent::Unchanged) => {}
             Err(e) => {
-                eprintln!("[steam] Process scan error: {e}");
+                log_error(&format!("[steam] Process scan error: {e}"));
             }
         }
     }
@@ -452,7 +513,7 @@ impl GuardState {
                         }
                     }
                     let paused = self.paused_until(unix_now_secs()).is_some();
-                    println!("[policy] Added domain: {canonical}");
+                    log_line(&format!("[policy] Added domain: {canonical}"));
                     self.sync_hosts(paused);
                     Response::DomainAdded {
                         domain: canonical,
@@ -532,7 +593,7 @@ impl GuardState {
                     }
                 }
                 let paused = self.paused_until(unix_now_secs()).is_some();
-                println!("[policy] Removed domain: {canonical}");
+                log_line(&format!("[policy] Removed domain: {canonical}"));
                 self.sync_hosts(paused);
                 Response::DomainRemoved {
                     domain: canonical,
@@ -574,10 +635,10 @@ impl GuardState {
                         message: format!("failed to persist config: {e}"),
                     });
                 }
-                println!(
+                log_line(&format!(
                     "[policy] Paused for {minutes} minute(s); signed stand-down written to {}",
                     self.stand_down_path().display()
-                );
+                ));
                 self.sync_hosts(true);
                 self.sync_doh(true);
                 Response::Paused {
@@ -606,11 +667,11 @@ impl GuardState {
                         });
                     }
                 };
-                println!(
+                log_line(&format!(
                     "[policy] Uninstall stand-down authorized (nonce={}); written to {}",
                     sd.nonce,
                     self.stand_down_path().display()
-                );
+                ));
                 Response::UninstallAuthorized {
                     stand_down_file: self.stand_down_path().display().to_string(),
                     expires_at: sd.expires_at,
@@ -679,11 +740,13 @@ fn load_config_with_backup(
             Ok((cfg, true))
         }
         ConfigCheck::RestoredFromBackup(cfg) => {
-            eprintln!("[integrity] Restored blocklist.json from HMAC-verified backup on startup.");
+            log_line("[integrity] Restored blocklist.json from HMAC-verified backup on startup.");
             Ok((cfg, true))
         }
         ConfigCheck::Invalid(msg) => {
-            eprintln!("[warning] Config HMAC verification failed ({msg}); starting with default config.");
+            log_error(&format!(
+                "[warning] Config HMAC verification failed ({msg}); starting with default config."
+            ));
             Ok((BlocklistConfig::default(), false))
         }
     }
@@ -726,6 +789,170 @@ fn spawn_background_loop(
     })
 }
 
+fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
+    STOP_FLAG.store(false, Ordering::SeqCst);
+    let _ = ACTIVE_PIPE.set(Mutex::new(cfg.pipe_name.clone()));
+
+    let mut initial_state = GuardState::new(cfg)?;
+    initial_state.run_integrity_check();
+    initial_state.poll_steam();
+
+    let (mode, dry_run) = initial_state.mode_label();
+    let domain_count = initial_state.config.blocked_domains.len();
+    let hmac_ok = initial_state.config_hmac_valid;
+    let hosts_target = initial_state.hosts.hosts_path().display().to_string();
+    let hosts_status = initial_state.hosts.last_status().to_string();
+    let doh_status = initial_state.doh.last_status().to_string();
+    let steam_snap = initial_state.steam.snapshot();
+
+    log_line(&format!("Desktop Guardian service ({mode})"));
+    log_line(&format!("  Pipe:            {}", cfg.pipe_name));
+    log_line(&format!("  Data dir:        {}", cfg.data_dir.display()));
+    log_line(&format!("  Domains:         {domain_count}"));
+    log_line(&format!("  HMAC OK:         {hmac_ok}"));
+    log_line(&format!("  Hosts target:    {hosts_target}"));
+    log_line(&format!("  Hosts status:    {hosts_status}"));
+    log_line(&format!("  DoH status:      {doh_status}"));
+    log_line(&format!(
+        "  Steam watcher:   running={} ({})",
+        steam_snap.running, steam_snap.policy_status
+    ));
+    log_line(&format!(
+        "  Intervals:       integrity={}s, steam={}s",
+        cfg.check_interval_secs, cfg.steam_interval_secs
+    ));
+    if dry_run {
+        log_line("  Note:            Dry-run mode — real hosts file and HKLM policies are NOT modified.");
+    }
+
+    let state = Arc::new(Mutex::new(initial_state));
+    let bg_handle = spawn_background_loop(
+        Arc::clone(&state),
+        Duration::from_secs(cfg.check_interval_secs),
+        Duration::from_secs(cfg.steam_interval_secs),
+    );
+
+    let pipe_state = Arc::clone(&state);
+    let pipe_result = run_pipe_server(&cfg.pipe_name, &STOP_FLAG, move |req| {
+        match pipe_state.lock() {
+            Ok(mut guard) => guard.handle_request(req),
+            Err(_) => ResponseEnvelope::new(Response::Error {
+                code: "internal_error".to_string(),
+                message: "service state lock poisoned".to_string(),
+            }),
+        }
+    });
+
+    STOP_FLAG.store(true, Ordering::SeqCst);
+    let _ = bg_handle.join();
+
+    pipe_result
+}
+
+#[cfg(windows)]
+mod win_service {
+    use std::ffi::OsString;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use windows_service::define_windows_service;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+    use windows_service::service_dispatcher;
+
+    use shared::pipe::wake_pipe_server;
+    use shared::service_info::SERVICE_NAME;
+
+    use super::{log_error, log_line, run_runtime, ServiceConfig, ACTIVE_PIPE, SERVICE_CONFIG, STOP_FLAG};
+
+    define_windows_service!(ffi_service_main, service_main);
+
+    pub fn dispatch(cfg: ServiceConfig) -> windows_service::Result<()> {
+        let _ = SERVICE_CONFIG.set(cfg);
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+    }
+
+    fn service_main(_arguments: Vec<OsString>) {
+        let Some(cfg) = SERVICE_CONFIG.get().cloned() else {
+            return;
+        };
+
+        let event_handler = move |control_event| -> ServiceControlHandlerResult {
+            match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    STOP_FLAG.store(true, Ordering::SeqCst);
+                    if let Some(lock) = ACTIVE_PIPE.get() {
+                        if let Ok(pipe) = lock.lock() {
+                            wake_pipe_server(&pipe);
+                        }
+                    }
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            }
+        };
+
+        let status_handle = match service_control_handler::register(SERVICE_NAME, event_handler) {
+            Ok(h) => h,
+            Err(e) => {
+                log_error(&format!("failed to register SCM control handler: {e}"));
+                return;
+            }
+        };
+
+        let report = |state: ServiceState, accept: ServiceControlAccept, exit_code: ServiceExitCode| {
+            let status = ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: state,
+                controls_accepted: accept,
+                exit_code,
+                checkpoint: 0,
+                wait_hint: Duration::from_secs(10),
+                process_id: None,
+            };
+            let _ = status_handle.set_service_status(status);
+        };
+
+        report(
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::NO_ERROR,
+        );
+
+        report(
+            ServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            ServiceExitCode::NO_ERROR,
+        );
+
+        let exit_code = match run_runtime(&cfg) {
+            Ok(()) => {
+                log_line("guard-service stopped cleanly.");
+                ServiceExitCode::NO_ERROR
+            }
+            Err(e) => {
+                log_error(&format!("guard-service terminated with error: {e}"));
+                ServiceExitCode::Win32(1)
+            }
+        };
+
+        report(
+            ServiceState::StopPending,
+            ServiceControlAccept::empty(),
+            exit_code,
+        );
+        report(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            exit_code,
+        );
+    }
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -740,83 +967,41 @@ fn main() {
         }
     };
 
-    if !cfg.console {
-        eprintln!("Windows Service mode is scheduled for Phase 3.");
-        eprintln!("For local console testing, run with: guard-service --console");
-        std::process::exit(1);
-    }
-
-    let mut initial_state = match GuardState::new(&cfg) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to initialize service state: {e}");
+    if cfg.service {
+        let _ = fs::create_dir_all(&cfg.data_dir);
+        let _ = LOG_FILE.set(Mutex::new(cfg.data_dir.join("guard-service.log")));
+        log_line(&format!("Starting Windows Service '{SERVICE_NAME}'..."));
+        #[cfg(windows)]
+        {
+            if let Err(e) = win_service::dispatch(cfg) {
+                log_error(&format!("service dispatcher failed: {e}"));
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("Windows Service mode is only supported on Windows.");
             std::process::exit(1);
         }
-    };
+    }
 
-    // Perform an initial integrity pass and Steam scan before accepting requests.
-    initial_state.run_integrity_check();
-    initial_state.poll_steam();
-
-    let (mode, dry_run) = initial_state.mode_label();
-    let domain_count = initial_state.config.blocked_domains.len();
-    let hmac_ok = initial_state.config_hmac_valid;
-    let hosts_target = initial_state.hosts.hosts_path().display().to_string();
-    let hosts_status = initial_state.hosts.last_status().to_string();
-    let doh_status = initial_state.doh.last_status().to_string();
-    let steam_snap = initial_state.steam.snapshot();
-
-    let _ = ACTIVE_PIPE.set(Mutex::new(cfg.pipe_name.clone()));
+    if !cfg.console {
+        eprintln!("Specify --console for foreground testing or --service when launched by Windows SCM.");
+        print_usage();
+        std::process::exit(2);
+    }
 
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
 
-    println!("Desktop Guardian service ({mode})");
-    println!("  Pipe:            {}", cfg.pipe_name);
-    println!("  Data dir:        {}", cfg.data_dir.display());
-    println!("  Domains:         {domain_count}");
-    println!("  HMAC OK:         {hmac_ok}");
-    println!("  Hosts target:    {hosts_target}");
-    println!("  Hosts status:    {hosts_status}");
-    println!("  DoH status:      {doh_status}");
-    println!(
-        "  Steam watcher:   running={} ({})",
-        steam_snap.running, steam_snap.policy_status
-    );
-    println!(
-        "  Intervals:       integrity={}s, steam={}s",
-        cfg.check_interval_secs, cfg.steam_interval_secs
-    );
-    if dry_run {
-        println!("  Note:            Dry-run mode — real hosts file and HKLM policies are NOT modified.");
-    }
     println!("Press Ctrl+C to stop.");
-
-    let state = Arc::new(Mutex::new(initial_state));
-    let bg_handle = spawn_background_loop(
-        Arc::clone(&state),
-        Duration::from_secs(cfg.check_interval_secs),
-        Duration::from_secs(cfg.steam_interval_secs),
-    );
-
-    let pipe_result = run_pipe_server(&cfg.pipe_name, &STOP_FLAG, |req| match state.lock() {
-        Ok(mut guard) => guard.handle_request(req),
-        Err(_) => ResponseEnvelope::new(Response::Error {
-            code: "internal_error".to_string(),
-            message: "service state lock poisoned".to_string(),
-        }),
-    });
-
-    STOP_FLAG.store(true, Ordering::SeqCst);
-    let _ = bg_handle.join();
-
-    if let Err(e) = pipe_result {
+    if let Err(e) = run_runtime(&cfg) {
         eprintln!("Pipe server error: {e}");
         std::process::exit(1);
     }
-
     println!("guard-service stopped cleanly.");
 }
 
@@ -845,7 +1030,6 @@ mod tests {
         write_atomic(&config_path, json.as_bytes()).unwrap();
         write_atomic(&backup_path, json.as_bytes()).unwrap();
 
-        // Tamper primary config
         fs::write(&config_path, json.replace("example.com", "evil.com")).unwrap();
 
         match verify_or_restore_config(&config_path, &backup_path, &key) {
@@ -855,7 +1039,6 @@ mod tests {
             _ => panic!("expected config to be restored from backup"),
         }
 
-        // Primary file should now be valid again
         match verify_or_restore_config(&config_path, &backup_path, &key) {
             ConfigCheck::Valid(valid) => {
                 assert_eq!(valid.blocked_domains, vec!["example.com".to_string()]);

@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use shared::hmac_util::SignedEnvelope;
@@ -17,6 +19,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const REPLACE_MAX_ATTEMPTS: usize = 5;
+const REPLACE_INITIAL_BACKOFF_MS: u64 = 50;
 
 /// Returns the default Windows `hosts` file path (`%SystemRoot%\System32\drivers\etc\hosts`).
 pub fn default_windows_hosts_path() -> PathBuf {
@@ -67,24 +72,69 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn is_transient_replace_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_transient_replace_error(_err: &io::Error) -> bool {
+    false
+}
+
+/// Replaces `target` with `tmp` atomically while retrying transient sharing/lock
+/// violations (e.g., DNS Client or AV scanning `hosts`). When `target` already
+/// exists on Windows, `ReplaceFileW` is used so the original file's ACLs,
+/// ownership, and metadata are preserved.
+#[cfg(windows)]
 fn replace_file_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        REPLACEFILE_WRITE_THROUGH,
     };
 
     let tmp_w = to_wide_null(tmp.as_os_str());
     let target_w = to_wide_null(target.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            tmp_w.as_ptr(),
-            target_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+
+    let mut backoff_ms = REPLACE_INITIAL_BACKOFF_MS;
+    for attempt in 1..=REPLACE_MAX_ATTEMPTS {
+        let ok = if target.exists() {
+            unsafe {
+                ReplaceFileW(
+                    target_w.as_ptr(),
+                    tmp_w.as_ptr(),
+                    std::ptr::null(),
+                    REPLACEFILE_WRITE_THROUGH,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            }
+        } else {
+            unsafe {
+                MoveFileExW(
+                    tmp_w.as_ptr(),
+                    target_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+        };
+
+        if ok != 0 {
+            return Ok(());
+        }
+
+        let err = io::Error::last_os_error();
+        if attempt < REPLACE_MAX_ATTEMPTS && is_transient_replace_error(&err) {
+            thread::sleep(Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(800);
+            continue;
+        }
+        return Err(err);
     }
-    Ok(())
+
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("exhausted retries replacing {}", target.display()),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -214,17 +264,40 @@ impl HostsManager {
         &self.last_status
     }
 
-    /// Captures an HMAC-signed backup of the clean (managed-block-stripped)
-    /// `hosts` file if a valid backup does not already exist.
+    /// Captures an HMAC-signed baseline backup of the clean (managed-block-stripped)
+    /// `hosts` file **only** when no backup file exists yet.
+    ///
+    /// Safety guarantees:
+    /// - If `backup_path` already exists—even if its HMAC fails—this method
+    ///   NEVER overwrites it (returns an error so tampering is surfaced).
+    /// - Refuses to capture an empty or whitespace-only `hosts` file as the
+    ///   baseline.
     pub fn ensure_backup(&self, key: &[u8]) -> io::Result<bool> {
         if self.mode == HostsMode::DryRun {
             return Ok(false);
         }
 
-        if self.backup_path.exists() && self.load_backup(key).is_ok() {
+        if self.backup_path.exists() {
+            // Validate existing backup; never overwrite a tampered/corrupted backup.
+            let _ = self.load_backup(key)?;
             return Ok(false);
         }
 
+        self.capture_backup_inner(key)
+    }
+
+    /// Explicitly refreshes the HMAC-signed clean baseline backup from the
+    /// current `hosts` file (still refusing empty/whitespace-only content).
+    #[allow(dead_code)]
+    pub fn capture_backup_force(&self, key: &[u8]) -> io::Result<()> {
+        if self.mode == HostsMode::DryRun {
+            return Ok(());
+        }
+        let _ = self.capture_backup_inner(key)?;
+        Ok(())
+    }
+
+    fn capture_backup_inner(&self, key: &[u8]) -> io::Result<bool> {
         if !self.hosts_path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -237,6 +310,16 @@ impl HostsManager {
 
         let current = fs::read_to_string(&self.hosts_path)?;
         let clean = remove_managed_section(&current);
+        if clean.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to capture empty hosts file {} as baseline backup",
+                    self.hosts_path.display()
+                ),
+            ));
+        }
+
         let backup = HostsBackup {
             hosts_path: self.hosts_path.display().to_string(),
             original_content: clean,
@@ -429,21 +512,45 @@ mod tests {
     }
 
     #[test]
-    fn detects_tampered_backup_hmac() {
+    fn detects_tampered_backup_hmac_and_never_overwrites_it() {
         let dir = TempDir::new("dg-hosts-hmac");
         let hosts_path = dir.0.join("hosts");
         let backup_path = dir.0.join("hosts.backup.json");
         let key = generate_key().unwrap();
 
         fs::write(&hosts_path, "127.0.0.1 localhost\r\n").unwrap();
-        let mgr = HostsManager::live(hosts_path.clone(), backup_path.clone(), false);
+        let mut mgr = HostsManager::live(hosts_path.clone(), backup_path.clone(), false);
         assert!(mgr.ensure_backup(&key).unwrap());
 
         let tampered = fs::read_to_string(&backup_path)
             .unwrap()
             .replace("localhost", "evilhost");
-        fs::write(&backup_path, tampered).unwrap();
+        fs::write(&backup_path, &tampered).unwrap();
 
         assert!(mgr.load_backup(&key).is_err());
+        // ensure_backup and apply must NOT silently replace the tampered backup
+        assert!(mgr.ensure_backup(&key).is_err());
+        assert!(mgr.apply(&key, &["example.com".to_string()]).is_err());
+        assert_eq!(fs::read_to_string(&backup_path).unwrap(), tampered);
+
+        // Explicit force capture refreshes baseline intentionally
+        mgr.capture_backup_force(&key).unwrap();
+        assert_eq!(
+            mgr.load_backup(&key).unwrap().original_content,
+            "127.0.0.1 localhost\r\n"
+        );
+    }
+
+    #[test]
+    fn refuses_empty_hosts_file_as_baseline_backup() {
+        let dir = TempDir::new("dg-hosts-empty");
+        let hosts_path = dir.0.join("hosts");
+        let backup_path = dir.0.join("hosts.backup.json");
+        let key = generate_key().unwrap();
+
+        fs::write(&hosts_path, "   \r\n\t\r\n").unwrap();
+        let mgr = HostsManager::live(hosts_path, backup_path.clone(), false);
+        assert!(mgr.ensure_backup(&key).is_err());
+        assert!(!backup_path.exists());
     }
 }

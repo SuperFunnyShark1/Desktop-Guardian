@@ -6,3 +6,4 @@ pub mod ipc;
 #[cfg(windows)]
 pub mod pipe;
 pub mod schema;
+pub mod service_info;

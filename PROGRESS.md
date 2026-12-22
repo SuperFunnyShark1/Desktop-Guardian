@@ -48,15 +48,50 @@
   - Verified URL normalization (`https://www.Example.com/test` -> `example.com`) and immediate temp `hosts` patching (4 managed lines).
   - Verified automatic background integrity restoration after wiping the temp `hosts` file AND tampering `blocklist.json`.
 
+## Completed: Phase 3
+
+- **Shared Service Metadata (`crates/shared/src/service_info.rs`)**
+  - Centralized `SERVICE_NAME` (`DesktopGuardianService`), `WATCHDOG_SERVICE_NAME` (`DesktopGuardianWatchdog`), display names, and `default_service_data_dir()` (`%ProgramData%\DesktopGuardian`).
+- **Hardened `hosts` Replacement & Backup Safety (`crates/service/src/hosts_manager.rs`)**
+  - Added retry with exponential backoff (5 attempts, 50ms -> 800ms) on transient Windows sharing/lock/access errors (`5`, `32`, `33`).
+  - Uses `ReplaceFileW(REPLACEFILE_WRITE_THROUGH)` when replacing an existing target file so Windows preserves original file ACLs, ownership, and metadata (falls back to `MoveFileExW` only when restoring a missing file).
+  - Never silently overwrites an existing `hosts.backup.json` (even if its HMAC fails); refuses to capture empty/whitespace-only `hosts` files as the baseline; added explicit `capture_backup_force()`.
+- **Overlapped Named Pipe Server (`crates/shared/src/pipe.rs`)**
+  - Upgraded to `FILE_FLAG_OVERLAPPED` with `MAX_CONCURRENT_CLIENTS = 4`, overlapped `ConnectNamedPipe`, bounded worker threads, and overlapped `ReadFile`/`WriteFile` with per-connection timeout (`5000ms`) + `CancelIo` + `DisconnectNamedPipe`.
+  - Added retry handling in `send_request` for transient `ERROR_PIPE_BUSY` handoffs and a regression test proving a stalled client cannot block concurrent callers.
+- **Windows Service Runtime (`crates/service/src/main.rs`)**
+  - Added `--service` mode using `windows-service` v0.8.1 (`define_windows_service!`, `service_dispatcher::start`, `service_control_handler::register`), handling `Stop`, `Shutdown`, and `Interrogate` cleanly.
+  - Defaults `--data-dir` to `%ProgramData%\DesktopGuardian` in `--service` mode and appends timestamped logs to `<data-dir>\guard-service.log` (1 MB simple rotation).
+  - Keeps `--console` safe foreground testing unchanged.
+- **Companion Watchdog Service (`crates/watchdog/src/main.rs`)**
+  - Implemented `guard-watchdog.exe` supporting `--console` and `--service` (`windows-service` v0.8.1), plus `--dry-run`, `--once`, `--data-dir`, `--target-service`, and `--interval` (default `15s`).
+  - Reads `guard.key` read-only (never invents a new key) and verifies HMAC-signed `stand-down.json`.
+  - Restarts a stopped target service via SCM **unless** a valid, unexpired `Pause` or `Uninstall` stand-down state is active (missing, expired, or tampered HMAC triggers restart).
+  - Added unit tests for the watchdog decision matrix and `stand-down.json` verification/tamper/expiry handling.
+- **PowerShell Scripts (`scripts/install.ps1`, `scripts/uninstall.ps1`)**
+  - Both support `-DryRun`, properly quote all executable/data/`sc.exe binPath=` paths containing spaces, and are PowerShell 5.1 compatible.
+  - `install.ps1` generates a random 256-bit `guard.key` if missing, registers both services (`start= auto`), configures `sc.exe failure` + `sc.exe failureflag 1` recovery actions, and refuses `-Harden` in Phase 3 (no `icacls` or `sc.exe sdset`).
+  - `uninstall.ps1` verifies the HMAC-signed `stand-down.json` (`mode = "uninstall"`, unexpired) using constant-time `HMACSHA256`, stops `DesktopGuardianWatchdog` first then `DesktopGuardianService`, deletes both services, and offers optional `-RemoveManagedHosts`, `-RemoveDoHPolicies`, `-RemoveData`, and `-SkipStandDownCheck` switches.
+
+## Verification
+
+- `cargo test --workspace`: **27 passed, 0 failed, 1 ignored** (`16` in `shared`, `9` in `service`, `2` in `watchdog`).
+  - Ignored test: `doh_policy::tests::hkcu_sandbox_enforce_idempotent_and_restores_tamper` (run with `cargo test -p service -- --ignored` outside the sandbox to verify live Win32 `HKCU` registry writes).
+- `cargo build --workspace`: succeeded with **0 warnings** across all 4 crates.
+- PowerShell parser syntax check passed for `scripts/install.ps1` and `scripts/uninstall.ps1`.
+- Dry-run checks verified:
+  - `scripts/install.ps1 -DryRun -Enforce -Start` prints properly quoted `binPath=` and `sc.exe failure` commands for paths with spaces.
+  - `scripts/install.ps1 -DryRun -Harden` exits non-zero as expected (hardening deferred to Phase 4).
+  - `guard-watchdog.exe --console --dry-run --once --data-dir ".\dev-data"` reports `DesktopGuardianService is not installed (no action)`.
+  - Cross-verified Rust-generated `stand-down.json` against `scripts/uninstall.ps1 -DryRun`: `valid=True` for authentic file and `valid=False (HMAC-SHA256 verification failed ...)` after tampering.
+
 ## Key Implementation Notes
 
 - **MSVC linker (`link.exe`) in shells:** Run `vcvars64.bat` (`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`) before `cargo test` / `cargo build` if `link.exe` is not on `PATH`.
 - **Paths with spaces:** Keep all PowerShell scripts (`install.ps1`, `uninstall.ps1`) and `sc.exe` service commands (`binPath=`, etc.) properly quoted for `Desktop Guardian`.
 - **`git` availability:** `git` was not on `PATH` in this sandbox session, so `git log -n 3` could not be executed; work resumed directly from `SPEC.md` and `PROGRESS.md`.
 
-## Next Step: Phase 3
+## Next Step: Phase 4
 
-- Windows Service registration and runtime (`windows-service` v0.8.1) in `guard-service.exe`.
-- `guard-watchdog.exe` companion Windows Service verifying HMAC-signed `stand-down.json` before restarting a stopped `guard-service.exe`.
-- `sc failure` recovery configuration.
-- `scripts/install.ps1 -DryRun` and `scripts/uninstall.ps1 -DryRun` (with properly quoted paths containing spaces).
+- Opt-in `-Harden` mode in `scripts/install.ps1` (`icacls` restrictive ACLs + `sc.exe sdset` service DACLs + mandatory uninstall token enforcement).
+- `.github/workflows/release.yml` Windows release build (`x86_64-pc-windows-msvc`) with SHA-256 checksums on version tags.
