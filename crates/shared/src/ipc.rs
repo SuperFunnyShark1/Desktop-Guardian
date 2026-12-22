@@ -1,0 +1,214 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::challenge::{ChallengePrompt, ProtectedAction};
+use crate::schema::unix_now_secs;
+
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\DesktopGuardian";
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_TOKEN_TTL_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub version: u32,
+    pub request: Request,
+}
+
+impl RequestEnvelope {
+    pub fn new(request: Request) -> Self {
+        Self {
+            version: IPC_PROTOCOL_VERSION,
+            request,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub version: u32,
+    pub response: Response,
+}
+
+impl ResponseEnvelope {
+    pub fn new(response: Response) -> Self {
+        Self {
+            version: IPC_PROTOCOL_VERSION,
+            response,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    AddDomain { domain: String },
+    RequestChallenge { action: ProtectedAction },
+    VerifyChallenge {
+        challenge_id: String,
+        response: String,
+    },
+    RemoveDomain { domain: String, token: String },
+    Pause { minutes: u32, token: String },
+    UninstallToken { token: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceStatus {
+    pub mode: String,
+    pub dry_run: bool,
+    pub paused: bool,
+    pub paused_until: Option<u64>,
+    pub blocked_count: usize,
+    pub blocked_domains: Vec<String>,
+    pub config_hmac_valid: bool,
+    pub active_stand_down: Option<String>,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssuedToken {
+    pub token: String,
+    pub action: ProtectedAction,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Response {
+    Status(ServiceStatus),
+    DomainAdded {
+        domain: String,
+        total_blocked: usize,
+    },
+    ChallengeIssued(ChallengePrompt),
+    TokenIssued(IssuedToken),
+    DomainRemoved {
+        domain: String,
+        total_blocked: usize,
+    },
+    Paused {
+        paused_until: u64,
+        stand_down_file: String,
+    },
+    UninstallAuthorized {
+        stand_down_file: String,
+        expires_at: u64,
+        nonce: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+struct TokenEntry {
+    action: ProtectedAction,
+    expires_at: u64,
+}
+
+/// In-memory store for single-use, expiring, action-scoped unlock tokens.
+///
+/// Cross-process pause/uninstall handoff does NOT rely solely on this store;
+/// once a token is redeemed for `Pause` or `Uninstall`, the service writes an
+/// HMAC-signed persisted `StandDownState` file.
+pub struct TokenStore {
+    tokens: HashMap<String, TokenEntry>,
+    ttl_secs: u64,
+}
+
+impl Default for TokenStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_TOKEN_TTL_SECS)
+    }
+}
+
+impl TokenStore {
+    pub fn new(ttl_secs: u64) -> Self {
+        Self {
+            tokens: HashMap::new(),
+            ttl_secs,
+        }
+    }
+
+    pub fn issue(&mut self, action: ProtectedAction) -> IssuedToken {
+        let now = unix_now_secs();
+        self.tokens.retain(|_, entry| entry.expires_at > now);
+
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).expect("OS RNG unavailable");
+        let token = hex::encode(bytes);
+        let expires_at = now + self.ttl_secs;
+
+        self.tokens.insert(
+            token.clone(),
+            TokenEntry {
+                action: action.clone(),
+                expires_at,
+            },
+        );
+
+        IssuedToken {
+            token,
+            action,
+            expires_at,
+        }
+    }
+
+    /// Consumes a token (single-use) and verifies it is unexpired and scoped to
+    /// `expected_action`.
+    pub fn consume(&mut self, token: &str, expected_action: &ProtectedAction) -> Result<(), String> {
+        let now = unix_now_secs();
+        let entry = self
+            .tokens
+            .remove(token.trim())
+            .ok_or_else(|| "unlock token not found or already used".to_string())?;
+
+        if now >= entry.expires_at {
+            return Err("unlock token expired".to_string());
+        }
+        if &entry.action != expected_action {
+            return Err("unlock token does not match requested action".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_request_round_trip() {
+        let env = RequestEnvelope::new(Request::AddDomain {
+            domain: "example.com".to_string(),
+        });
+        let json = serde_json::to_string(&env).unwrap();
+        let parsed: RequestEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.version, IPC_PROTOCOL_VERSION);
+        assert_eq!(parsed.request, env.request);
+    }
+
+    #[test]
+    fn token_is_single_use_and_action_scoped() {
+        let mut store = TokenStore::new(60);
+        let action = ProtectedAction::RemoveDomain {
+            domain: "example.com".to_string(),
+        };
+        let issued = store.issue(action.clone());
+
+        // Wrong action fails and consumes the token
+        let wrong = ProtectedAction::RemoveDomain {
+            domain: "other.com".to_string(),
+        };
+        assert!(store.consume(&issued.token, &wrong).is_err());
+        assert!(store.consume(&issued.token, &action).is_err());
+
+        // Fresh token works once
+        let issued2 = store.issue(action.clone());
+        assert!(store.consume(&issued2.token, &action).is_ok());
+        assert!(store.consume(&issued2.token, &action).is_err());
+    }
+}
