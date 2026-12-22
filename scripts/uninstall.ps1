@@ -1,15 +1,25 @@
 <#
 .SYNOPSIS
-    Uninstalls Desktop Guardian Windows services cleanly.
+    Uninstalls Desktop Guardian Windows services cleanly (standard or -Harden).
 
 .DESCRIPTION
-    Phase 3 uninstaller supporting -DryRun and proper quoting for paths
-    containing spaces. Verifies the HMAC-signed persisted stand-down.json
-    (mode = "uninstall", unexpired) before stopping DesktopGuardianWatchdog
-    first, then DesktopGuardianService, and deleting both services.
+    Supports -DryRun and properly quotes all paths containing spaces.
+    Verifies the HMAC-signed persisted stand-down.json (mode = "uninstall",
+    unexpired) before tearing down services. If a .hardened marker exists in
+    DataDir, a valid stand-down.json is strictly required (-SkipStandDownCheck
+    is refused).
 
-    Optionally strips the managed hosts block (with ipconfig /flushdns),
-    removes managed browser DoH policy values, and deletes the data directory.
+    Teardown order:
+      1. Verify HMAC-signed stand-down.json
+      2. Restore default service DACLs (sc.exe sdset) so hardened services can
+         be stopped and deleted cleanly
+      3. Stop DesktopGuardianWatchdog FIRST, then DesktopGuardianService
+      4. Delete both services
+      5. Restore standard ACLs on InstallDir and DataDir (icacls)
+      6. Clean up stand-down.json and .hardened marker
+      7. Remove InstallDir (unless -KeepInstallDir is specified)
+      8. Optionally strip managed hosts block, remove DoH policies, and delete
+         DataDir (-RemoveManagedHosts, -RemoveDoHPolicies, -RemoveData)
 #>
 [CmdletBinding()]
 param(
@@ -18,6 +28,7 @@ param(
     [switch]$RemoveManagedHosts,
     [switch]$RemoveDoHPolicies,
     [switch]$RemoveData,
+    [switch]$KeepInstallDir,
     [switch]$SkipStandDownCheck,
     [switch]$DryRun
 )
@@ -29,11 +40,20 @@ $ServiceName = "DesktopGuardianService"
 $WatchdogName = "DesktopGuardianWatchdog"
 $KeyPath = Join-Path $DataDir "guard.key"
 $StandDownPath = Join-Path $DataDir "stand-down.json"
+$HardenedMarkerPath = Join-Path $DataDir ".hardened"
 $HostsPath = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
 $ClientExe = Join-Path $InstallDir "guard-client.exe"
 
 $BeginMarker = "# BEGIN DESKTOP-GUARDIAN MANAGED BLOCK"
 $EndMarker = "# END DESKTOP-GUARDIAN MANAGED BLOCK"
+
+$SidSystem = "*S-1-5-18"
+$SidAdmins = "*S-1-5-32-544"
+
+# Standard default Windows service SDDL restoring full Admin control.
+$DefaultServiceSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+
+$IsHardened = Test-Path -LiteralPath $HardenedMarkerPath
 
 function Test-ConstantTimeEqual {
     param([string]$Left, [string]$Right)
@@ -126,13 +146,13 @@ function Assert-Administrator {
     }
 }
 
-Write-Host "Desktop Guardian Uninstaller (Phase 3)"
+Write-Host "Desktop Guardian Uninstaller (Phase 4)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
-Write-Host "  Install dir:  `"$InstallDir`""
-Write-Host "  Data dir:     `"$DataDir`""
+Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
+Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"
+Write-Host "  Hardened:     $IsHardened"
 Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
 Write-Host "  DoH policies: cleanup=$RemoveDoHPolicies"
-Write-Host "  Remove data:  $RemoveData"
 Write-Host ""
 
 $sdStatus = Test-UninstallStandDown
@@ -144,8 +164,11 @@ if ($DryRun) {
     }
 } else {
     Assert-Administrator
+    if ($IsHardened -and $SkipStandDownCheck) {
+        throw "Hardened installation detected (`"$HardenedMarkerPath`"): -SkipStandDownCheck is refused. Run `"$ClientExe`" uninstall-token first (or see README.md Emergency Recovery)."
+    }
     if (-not $SkipStandDownCheck -and -not $sdStatus.Valid) {
-        throw "Cannot uninstall: $($sdStatus.Reason). Run `"$ClientExe`" uninstall-token first (or pass -SkipStandDownCheck for non-hardened dev cleanup)."
+        throw "Cannot uninstall: $($sdStatus.Reason). Run `"$ClientExe`" uninstall-token first."
     }
     if ($sdStatus.Valid) {
         Write-Host "[Uninstall] Stand-down verified: $($sdStatus.Reason)"
@@ -153,6 +176,19 @@ if ($DryRun) {
         Write-Warning "Proceeding without verified stand-down (-SkipStandDownCheck): $($sdStatus.Reason)"
     }
 }
+
+# Restore default service DACLs first so hardened services can be stopped/deleted cleanly.
+Invoke-Step `
+    -Description "Restore default service DACLs ($WatchdogName, $ServiceName)" `
+    -DisplayCommand "sc.exe sdset `"$WatchdogName`" `"$DefaultServiceSddl`"; sc.exe sdset `"$ServiceName`" `"$DefaultServiceSddl`"" `
+    -Action {
+        foreach ($svc in @($WatchdogName, $ServiceName)) {
+            & sc.exe query $svc *> $null
+            if ($LASTEXITCODE -eq 0) {
+                & sc.exe sdset $svc $DefaultServiceSddl | Out-Null
+            }
+        }
+    }
 
 # Stop watchdog FIRST so it never restarts the main service during teardown.
 Invoke-Step `
@@ -190,6 +226,40 @@ Invoke-Step `
             & sc.exe delete $ServiceName
         }
     }
+
+Invoke-Step `
+    -Description "Restore standard ACLs on InstallDir and DataDir (for clean removal)" `
+    -DisplayCommand "icacls.exe `"$InstallDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"; icacls.exe `"$DataDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"" `
+    -Action {
+        foreach ($dir in @($InstallDir, $DataDir)) {
+            if (Test-Path -LiteralPath $dir) {
+                & icacls.exe $dir /inheritance:e /grant:r "${SidSystem}:(OI)(CI)F" "${SidAdmins}:(OI)(CI)F" | Out-Null
+                & icacls.exe (Join-Path $dir "*") /reset /T /C | Out-Null
+            }
+        }
+    }
+
+Invoke-Step `
+    -Description "Remove stale stand-down.json and .hardened marker" `
+    -DisplayCommand "Remove-Item -Force -LiteralPath `"$StandDownPath`", `"$HardenedMarkerPath`"" `
+    -Action {
+        foreach ($f in @($StandDownPath, $HardenedMarkerPath)) {
+            if (Test-Path -LiteralPath $f) {
+                Remove-Item -Force -LiteralPath $f
+            }
+        }
+    }
+
+if (-not $KeepInstallDir) {
+    Invoke-Step `
+        -Description "Remove install directory" `
+        -DisplayCommand "Remove-Item -Recurse -Force -LiteralPath `"$InstallDir`"" `
+        -Action {
+            if (Test-Path -LiteralPath $InstallDir) {
+                Remove-Item -Recurse -Force -LiteralPath $InstallDir
+            }
+        }
+}
 
 if ($RemoveManagedHosts) {
     Invoke-Step `
@@ -236,7 +306,7 @@ if ($RemoveDoHPolicies) {
 
 if ($RemoveData) {
     Invoke-Step `
-        -Description "Remove data directory (keys, backups, stand-down state, logs)" `
+        -Description "Remove data directory (keys, backups, logs)" `
         -DisplayCommand "Remove-Item -Recurse -Force -LiteralPath `"$DataDir`"" `
         -Action {
             if (Test-Path -LiteralPath $DataDir) {
@@ -247,7 +317,7 @@ if ($RemoveData) {
 
 Write-Host ""
 if ($DryRun) {
-    Write-Host "Dry-run complete. No services, files, or registry keys were modified."
+    Write-Host "Dry-run complete. No services, ACLs, DACLs, files, or registry keys were modified."
 } else {
     Write-Host "Uninstall complete."
 }

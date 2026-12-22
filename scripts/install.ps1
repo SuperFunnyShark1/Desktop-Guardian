@@ -3,13 +3,23 @@
     Installs Desktop Guardian Windows services (guard-service + guard-watchdog).
 
 .DESCRIPTION
-    Phase 3 installer supporting -DryRun and proper quoting for paths containing
-    spaces. Generates a fresh random 256-bit HMAC key (guard.key) if missing,
-    registers both Windows Services, and configures SCM failure recovery
-    (sc.exe failure + failureflag).
+    Supports -DryRun and properly quotes all paths containing spaces.
+    Prefers release binaries from target\release when all three executables
+    are present, falling back to target\debug for local testing (or use
+    -SourceDir to override explicitly).
 
-    Note: Restrictive ACLs (icacls) and service DACL hardening (sc.exe sdset)
-    are intentionally deferred to Phase 4 (-Harden is not executed in Phase 3).
+    Generates a fresh random 256-bit HMAC key (guard.key) if missing, registers
+    both Windows Services, and configures SCM failure recovery (sc.exe failure
+    + failureflag).
+
+    Opt-in -Harden applies:
+      - Restrictive icacls ACLs on InstallDir and DataDir (using locale-
+        independent SIDs: SYSTEM, Administrators, Users).
+      - Restrictive sc.exe sdset service DACLs blocking casual stop, delete,
+        and config changes by Administrators (while keeping LocalSystem full
+        control and WRITE_DAC/WRITE_OWNER for uninstall/recovery).
+      - A .hardened marker file inside DataDir so uninstall.ps1 strictly
+        enforces a valid HMAC-signed uninstall stand-down.
 #>
 [CmdletBinding()]
 param(
@@ -21,30 +31,59 @@ param(
     [int]$WatchdogIntervalSecs = 15,
     [switch]$Enforce,
     [switch]$Start,
-    [switch]$DryRun,
-    [switch]$Harden
+    [switch]$Harden,
+    [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-
-if ($Harden) {
-    throw "Opt-in hardening (-Harden: icacls / sc.exe sdset) is deferred to Phase 4 and is not implemented in Phase 3."
-}
 
 $ServiceName = "DesktopGuardianService"
 $ServiceDisplayName = "Desktop Guardian Service"
 $WatchdogName = "DesktopGuardianWatchdog"
 $WatchdogDisplayName = "Desktop Guardian Watchdog"
 
+# Well-known locale-independent SIDs:
+#   *S-1-5-18     = NT AUTHORITY\SYSTEM
+#   *S-1-5-32-544 = BUILTIN\Administrators
+#   *S-1-5-32-545 = BUILTIN\Users
+$SidSystem = "*S-1-5-18"
+$SidAdmins = "*S-1-5-32-544"
+$SidUsers = "*S-1-5-32-545"
+
+# Hardened service DACL (SDDL):
+#   SY (LocalSystem):    full control (SCM + watchdog restarts work cleanly)
+#   BA (Administrators): query/status/interrogate/read-control/WRITE_DAC/WRITE_OWNER
+#                        (NO stop WP, NO delete SD, NO change config DC, NO pause DT)
+#   IU / SU:             read-only query
+$HardenedServiceSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe")
+
+function Test-AllBinsPresent {
+    param([string]$Dir)
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path -LiteralPath $Dir)) {
+        return $false
+    }
+    foreach ($bin in $RequiredBins) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Dir $bin))) {
+            return $false
+        }
+    }
+    return $true
+}
+
+$SourceKind = "custom (-SourceDir)"
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
     $ReleaseDir = Join-Path $RepoRoot "target\release"
     $DebugDir = Join-Path $RepoRoot "target\debug"
-    if (Test-Path (Join-Path $ReleaseDir "guard-service.exe")) {
+    if (Test-AllBinsPresent -Dir $ReleaseDir) {
         $SourceDir = $ReleaseDir
+        $SourceKind = "release (preferred)"
     } else {
         $SourceDir = $DebugDir
+        $SourceKind = "debug (fallback)"
     }
 }
 
@@ -56,6 +95,7 @@ $DstService = Join-Path $InstallDir "guard-service.exe"
 $DstWatchdog = Join-Path $InstallDir "guard-watchdog.exe"
 $DstClient = Join-Path $InstallDir "guard-client.exe"
 $KeyPath = Join-Path $DataDir "guard.key"
+$HardenedMarkerPath = Join-Path $DataDir ".hardened"
 
 $ServiceArgs = "--service --data-dir `"$DataDir`" --check-interval $CheckIntervalSecs --steam-interval $SteamIntervalSecs"
 if ($Enforce) {
@@ -84,12 +124,18 @@ function Invoke-Step {
 }
 
 function Invoke-Sc {
-    param(
-        [string[]]$Arguments
-    )
+    param([string[]]$Arguments)
     & sc.exe @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "sc.exe failed (exit $LASTEXITCODE): sc.exe $($Arguments -join ' ')"
+    }
+}
+
+function Invoke-Icacls {
+    param([string[]]$Arguments)
+    & icacls.exe @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls.exe failed (exit $LASTEXITCODE): icacls.exe $($Arguments -join ' ')"
     }
 }
 
@@ -116,19 +162,19 @@ function Assert-Administrator {
 if (-not $DryRun) {
     Assert-Administrator
     foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient)) {
-        if (-not (Test-Path $bin)) {
-            throw "Missing built binary: `"$bin`". Build first with 'cargo build --workspace' (or '--release')."
+        if (-not (Test-Path -LiteralPath $bin)) {
+            throw "Missing built binary: `"$bin`". Build first with 'cargo build --release --workspace' (or '--workspace')."
         }
     }
 }
 
-Write-Host "Desktop Guardian Installer (Phase 3)"
+Write-Host "Desktop Guardian Installer (Phase 4)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
-Write-Host "  Source dir:   `"$SourceDir`""
+Write-Host "  Source dir:   `"$SourceDir`" [$SourceKind]"
 Write-Host "  Install dir:  `"$InstallDir`""
 Write-Host "  Data dir:     `"$DataDir`""
 Write-Host "  Enforce mode: $Enforce"
-Write-Host "  Hardening:    DISABLED (Phase 4 opt-in only)"
+Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
 
 Invoke-Step `
@@ -234,9 +280,52 @@ if ($Start) {
         }
 }
 
+if ($Harden) {
+    # Hardening is applied LAST (after binaries are copied, key is created, and
+    # services are registered/started) so setup itself never fights locked ACLs.
+    Invoke-Step `
+        -Description "Write .hardened marker inside DataDir" `
+        -DisplayCommand "Set-Content -Path `"$HardenedMarkerPath`" -Value `"hardened=true`"" `
+        -Action {
+            [System.IO.File]::WriteAllText($HardenedMarkerPath, "hardened=true`n", [System.Text.Encoding]::ASCII)
+        }
+
+    Invoke-Step `
+        -Description "Harden InstallDir ACLs (SYSTEM=F, Admins=RX, Users=RX)" `
+        -DisplayCommand "icacls.exe `"$InstallDir`" /inheritance:r /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)RX`" `"${SidUsers}:(OI)(CI)RX`" && icacls.exe `"$InstallDir\*`" /reset /T /C" `
+        -Action {
+            Invoke-Icacls -Arguments @($InstallDir, "/inheritance:r", "/grant:r", "${SidSystem}:(OI)(CI)F", "${SidAdmins}:(OI)(CI)RX", "${SidUsers}:(OI)(CI)RX")
+            Invoke-Icacls -Arguments @((Join-Path $InstallDir "*"), "/reset", "/T", "/C")
+        }
+
+    Invoke-Step `
+        -Description "Harden DataDir ACLs (SYSTEM=F, Admins=R, no Users access)" `
+        -DisplayCommand "icacls.exe `"$DataDir`" /inheritance:r /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)R`" && icacls.exe `"$DataDir\*`" /reset /T /C" `
+        -Action {
+            Invoke-Icacls -Arguments @($DataDir, "/inheritance:r", "/grant:r", "${SidSystem}:(OI)(CI)F", "${SidAdmins}:(OI)(CI)R")
+            Invoke-Icacls -Arguments @((Join-Path $DataDir "*"), "/reset", "/T", "/C")
+        }
+
+    Invoke-Step `
+        -Description "Harden $ServiceName DACL (block casual stop/delete/config by Admins)" `
+        -DisplayCommand "sc.exe sdset `"$ServiceName`" `"$HardenedServiceSddl`"" `
+        -Action {
+            Invoke-Sc -Arguments @("sdset", $ServiceName, $HardenedServiceSddl)
+        }
+
+    Invoke-Step `
+        -Description "Harden $WatchdogName DACL (block casual stop/delete/config by Admins)" `
+        -DisplayCommand "sc.exe sdset `"$WatchdogName`" `"$HardenedServiceSddl`"" `
+        -Action {
+            Invoke-Sc -Arguments @("sdset", $WatchdogName, $HardenedServiceSddl)
+        }
+}
+
 Write-Host ""
 if ($DryRun) {
-    Write-Host "Dry-run complete. No files, keys, registry keys, or services were modified."
+    Write-Host "Dry-run complete. No files, keys, registry keys, ACLs, DACLs, or services were modified."
+} elseif ($Start) {
+    Write-Host "Installation complete. Services have been started."
 } else {
     Write-Host "Installation complete. Start services with: sc.exe start `"$ServiceName`"; sc.exe start `"$WatchdogName`""
 }

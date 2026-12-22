@@ -8,20 +8,30 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenAppContainerSid,
+    TokenIntegrityLevel, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+};
 
 use crate::ipc::{RequestEnvelope, ResponseEnvelope};
 
@@ -285,7 +295,7 @@ pub fn send_request(pipe_name: &str, request: &RequestEnvelope) -> io::Result<Re
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                PIPE_CLIENT_ACCESS,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -348,7 +358,7 @@ pub fn wake_pipe_server(pipe_name: &str) {
     let h = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            PIPE_CLIENT_ACCESS,
             0,
             ptr::null(),
             OPEN_EXISTING,
@@ -363,17 +373,233 @@ pub fn wake_pipe_server(pipe_name: &str) {
     }
 }
 
-fn create_pipe_instance(wide_name: &[u16]) -> io::Result<HandleGuard> {
+/// Named Pipe DACL (SDDL):
+/// - `SY` (LocalSystem): Generic All
+/// - `BA` (Administrators): Generic All
+/// - `OW` (Owner / creator, e.g. dev user in `--console` mode): Generic All
+/// - `IU` (Interactive Users): read/write message access (`0x0012019b`),
+///   explicitly excluding `FILE_CREATE_PIPE_INSTANCE` (`0x00000004`) so
+///   standard users can run `guard-client.exe` while cannot squat the pipe.
+///
+/// Paired with `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`
+/// on the initial instance. Privileged actions (`RemoveDomain`, `Pause`,
+/// `UninstallToken`) are always gated by challenge + single-use unlock token.
+/// Access mask granted to local interactive users (`IU`) on the Named Pipe:
+/// `READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA
+///  | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES` (0x0012019b).
+/// Explicitly excludes `FILE_CREATE_PIPE_INSTANCE` (0x0004) so standard users
+/// can talk to `guard-service.exe` without being able to squat the pipe name.
+const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
+
+/// Base Named Pipe SDDL (used by `LocalSystem` service mode):
+/// - `SY` (LocalSystem): Generic All
+/// - `BA` (Administrators): Generic All
+/// - `IU` (Interactive Users): read/write message access (`0x0012019b`),
+///   explicitly excluding `FILE_CREATE_PIPE_INSTANCE` (`0x00000004`) so
+///   standard users can run `guard-client.exe` without squatting the pipe.
+/// - `S:(ML;;NW;;;ME)`: Medium Mandatory Level so standard Medium-IL users can
+///   connect to the `LocalSystem` service while Low-IL browser renderers are
+///   blocked by Mandatory Integrity Control.
+///
+/// At runtime, `build_pipe_sddl()` also appends the current process user SID
+/// with Generic All when running outside `LocalSystem` (e.g., `--console` dev
+/// mode or tests), and matches Low IL if the server itself was launched inside
+/// a Low-IL sandbox. Paired with `PIPE_REJECT_REMOTE_CLIENTS` and
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` on the initial instance.
+///
+/// Privileged actions (`RemoveDomain`, `Pause`, `UninstallToken`) are always
+/// gated by challenge + single-use unlock token regardless of caller SID.
+pub const PIPE_SECURITY_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)S:(ML;;NW;;;ME)";
+
+fn current_token_is_low_integrity(token: HANDLE) -> bool {
+    unsafe {
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenIntegrityLevel, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return false;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        if sid.is_null() {
+            return false;
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return false;
+        }
+        let il = *GetSidSubAuthority(sid, (*count_ptr - 1) as u32);
+        // SECURITY_MANDATORY_LOW_RID = 0x1000, MEDIUM_RID = 0x2000
+        il < 0x2000
+    }
+}
+
+fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut str_sid: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut str_sid) == 0 || str_sid.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *str_sid.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(str_sid, len));
+        LocalFree(str_sid as *mut _);
+        Some(s)
+    }
+}
+
+fn current_process_pipe_identity() -> (Option<String>, Option<String>, bool) {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return (None, None, false);
+        }
+        let _token_guard = HandleGuard(token);
+
+        let is_low = current_token_is_low_integrity(token);
+
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        let user_sid = if needed > 0 {
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                needed,
+                &mut needed,
+            ) != 0
+            {
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                sid_to_string(user.User.Sid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut ac_needed: u32 = 0;
+        GetTokenInformation(
+            token,
+            TokenAppContainerSid,
+            ptr::null_mut(),
+            0,
+            &mut ac_needed,
+        );
+        let appcontainer_sid = if ac_needed > 0 {
+            let mut buf = vec![0u8; ac_needed as usize];
+            if GetTokenInformation(
+                token,
+                TokenAppContainerSid,
+                buf.as_mut_ptr() as *mut _,
+                ac_needed,
+                &mut ac_needed,
+            ) != 0
+            {
+                let info = &*(buf.as_ptr() as *const TOKEN_APPCONTAINER_INFORMATION);
+                sid_to_string(info.TokenAppContainer)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (user_sid, appcontainer_sid, is_low)
+    }
+}
+
+fn build_pipe_sddl() -> String {
+    let (user_sid, appcontainer_sid, is_low) = current_process_pipe_identity();
+    let label = if is_low { "LW" } else { "ME" };
+    let mut dacl = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(sid) = user_sid {
+        if sid != "S-1-5-18" {
+            dacl.push_str(&format!("(A;;GA;;;{sid})"));
+        }
+    }
+    if let Some(ac_sid) = appcontainer_sid {
+        dacl.push_str(&format!("(A;;GA;;;{ac_sid})"));
+    }
+    dacl.push_str(&format!("(A;;0x0012019b;;;IU)S:(ML;;NW;;;{label})"));
+    dacl
+}
+
+struct PipeSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl PipeSecurityDescriptor {
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = to_wide_null(sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+        }
+        Ok(Self(sd))
+    }
+
+    fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for PipeSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+fn create_pipe_instance(wide_name: &[u16], is_first: bool) -> io::Result<HandleGuard> {
+    let sddl = build_pipe_sddl();
+    let sd = PipeSecurityDescriptor::from_sddl(&sddl)?;
+    let sa = sd.as_security_attributes();
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if is_first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+
     let h = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             MAX_CONCURRENT_CLIENTS as u32,
             PIPE_BUF_SIZE,
             PIPE_BUF_SIZE,
             DEFAULT_IO_TIMEOUT_MS,
-            ptr::null(),
+            &sa,
         )
     };
     if h == INVALID_HANDLE_VALUE {
@@ -416,8 +642,9 @@ where
     let connect_event = create_manual_event()?;
 
     // Keep an initial pipe instance open before looping so clients never race
-    // ERROR_FILE_NOT_FOUND between sequential calls.
-    let mut pending_pipe = create_pipe_instance(&wide)?;
+    // ERROR_FILE_NOT_FOUND between sequential calls. `FILE_FLAG_FIRST_PIPE_INSTANCE`
+    // ensures no pre-existing squatter process owns the pipe name.
+    let mut pending_pipe = create_pipe_instance(&wide, true)?;
 
     while !stop_flag.load(Ordering::SeqCst) {
         unsafe {
@@ -482,7 +709,7 @@ where
 
         // Immediately allocate the next listening instance BEFORE handing off
         // the connected client so subsequent callers never hit a gap.
-        let next_pipe = match create_pipe_instance(&wide) {
+        let next_pipe = match create_pipe_instance(&wide, false) {
             Ok(p) => p,
             Err(_) => {
                 // Pool full temporarily: handle inline then reuse pending_pipe.
@@ -547,6 +774,13 @@ mod tests {
     use crate::ipc::{Request, Response};
 
     #[test]
+    fn pipe_sddl_parses_cleanly() {
+        let _base = PipeSecurityDescriptor::from_sddl(PIPE_SECURITY_SDDL).unwrap();
+        let effective = build_pipe_sddl();
+        let _eff = PipeSecurityDescriptor::from_sddl(&effective).unwrap();
+    }
+
+    #[test]
     fn stalled_client_does_not_block_concurrent_request() {
         let nonce = generate_nonce_hex().unwrap();
         let pipe_name = format!(r"\\.\pipe\DesktopGuardianPipeTest-{nonce}");
@@ -577,7 +811,7 @@ mod tests {
         let stalled = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                PIPE_CLIENT_ACCESS,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -585,7 +819,12 @@ mod tests {
                 ptr::null_mut(),
             )
         };
-        assert_ne!(stalled, INVALID_HANDLE_VALUE);
+        assert_ne!(
+            stalled,
+            INVALID_HANDLE_VALUE,
+            "stalled CreateFileW failed: {}",
+            io::Error::last_os_error()
+        );
         let _stalled_guard = HandleGuard(stalled);
 
         // Concurrent normal request must still succeed quickly (< 400ms timeout)
