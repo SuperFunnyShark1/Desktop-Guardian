@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "challenges": [
+    {
+      "id": "reflection-pause-default",
+      "title": "Intentional Pause Reflection",
+      "category": "reflection",
+      "actions": ["pause", "remove_domain"],
+      "case_sensitive": true,
+      "normalize_whitespace": true,
+      "min_seconds": 10,
+      "text": "I am choosing to pause my guard intentionally and will restore protection."
+    },
+    {
+      "id": "reflection-uninstall-default",
+      "title": "Intentional Uninstall Confirmation",
+      "category": "reflection",
+      "actions": ["uninstall"],
+      "case_sensitive": true,
+      "normalize_whitespace": true,
+      "min_seconds": 15,
+      "text": "I understand that removing Desktop Guardian disables protection on this device until I reinstall it."
+    }
+  ]
+}

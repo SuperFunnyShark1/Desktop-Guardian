@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Uninstalls Desktop Guardian Windows services cleanly (standard or -Harden).
+    Uninstalls Desktop Guardian Windows services and tray icon cleanly.
 
 .DESCRIPTION
     Supports -DryRun and properly quotes all paths containing spaces.
@@ -15,11 +15,13 @@
          be stopped and deleted cleanly
       3. Stop DesktopGuardianWatchdog FIRST, then DesktopGuardianService
       4. Delete both services
-      5. Restore standard ACLs on InstallDir and DataDir (icacls)
-      6. Clean up stand-down.json and .hardened marker
-      7. Remove InstallDir (unless -KeepInstallDir is specified)
-      8. Optionally strip managed hosts block, remove DoH policies, and delete
-         DataDir (-RemoveManagedHosts, -RemoveDoHPolicies, -RemoveData)
+      5. Stop running guard-tray.exe and remove HKLM Run autostart entry
+      6. Restore standard ACLs on InstallDir and DataDir (resetting child ACLs
+         with /reset /T /C before removing LocalSystem-owned files)
+      7. Clean up stand-down.json and .hardened marker
+      8. Remove InstallDir (unless -KeepInstallDir is specified)
+      9. Optionally strip managed hosts block, remove DoH policies, reset DNS
+         adapters to automatic (-RemoveSafeDns), and delete DataDir (-RemoveData)
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +29,7 @@ param(
     [string]$DataDir = "C:\ProgramData\DesktopGuardian",
     [switch]$RemoveManagedHosts,
     [switch]$RemoveDoHPolicies,
+    [switch]$RemoveSafeDns,
     [switch]$RemoveData,
     [switch]$KeepInstallDir,
     [switch]$SkipStandDownCheck,
@@ -38,6 +41,8 @@ $ErrorActionPreference = "Stop"
 
 $ServiceName = "DesktopGuardianService"
 $WatchdogName = "DesktopGuardianWatchdog"
+$TrayRunKeyPath = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"
+$TrayRunValueName = "DesktopGuardianTray"
 $KeyPath = Join-Path $DataDir "guard.key"
 $StandDownPath = Join-Path $DataDir "stand-down.json"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
@@ -124,13 +129,15 @@ function Test-UninstallStandDown {
 function Invoke-Step {
     param(
         [string]$Description,
-        [string]$DisplayCommand,
+        [string[]]$DisplayCommands,
         [scriptblock]$Action
     )
     if ($DryRun) {
         Write-Host "[DryRun] $Description"
-        if (-not [string]::IsNullOrWhiteSpace($DisplayCommand)) {
-            Write-Host "         $DisplayCommand"
+        foreach ($cmd in $DisplayCommands) {
+            if (-not [string]::IsNullOrWhiteSpace($cmd)) {
+                Write-Host "         $cmd"
+            }
         }
     } else {
         Write-Host "[Uninstall] $Description"
@@ -146,13 +153,14 @@ function Assert-Administrator {
     }
 }
 
-Write-Host "Desktop Guardian Uninstaller (Phase 4)"
+Write-Host "Desktop Guardian Uninstaller (Phase 5)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
 Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"
 Write-Host "  Hardened:     $IsHardened"
 Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
 Write-Host "  DoH policies: cleanup=$RemoveDoHPolicies"
+Write-Host "  Safe DNS:     reset=$RemoveSafeDns"
 Write-Host ""
 
 $sdStatus = Test-UninstallStandDown
@@ -180,7 +188,10 @@ if ($DryRun) {
 # Restore default service DACLs first so hardened services can be stopped/deleted cleanly.
 Invoke-Step `
     -Description "Restore default service DACLs ($WatchdogName, $ServiceName)" `
-    -DisplayCommand "sc.exe sdset `"$WatchdogName`" `"$DefaultServiceSddl`"; sc.exe sdset `"$ServiceName`" `"$DefaultServiceSddl`"" `
+    -DisplayCommands @(
+        "sc.exe sdset `"$WatchdogName`" `"$DefaultServiceSddl`"",
+        "sc.exe sdset `"$ServiceName`" `"$DefaultServiceSddl`""
+    ) `
     -Action {
         foreach ($svc in @($WatchdogName, $ServiceName)) {
             & sc.exe query $svc *> $null
@@ -193,7 +204,7 @@ Invoke-Step `
 # Stop watchdog FIRST so it never restarts the main service during teardown.
 Invoke-Step `
     -Description "Stop companion watchdog service ($WatchdogName)" `
-    -DisplayCommand "sc.exe stop `"$WatchdogName`"" `
+    -DisplayCommands @("sc.exe stop `"$WatchdogName`"") `
     -Action {
         & sc.exe query $WatchdogName *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -204,7 +215,7 @@ Invoke-Step `
 
 Invoke-Step `
     -Description "Stop main service ($ServiceName)" `
-    -DisplayCommand "sc.exe stop `"$ServiceName`"" `
+    -DisplayCommands @("sc.exe stop `"$ServiceName`"") `
     -Action {
         & sc.exe query $ServiceName *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -215,7 +226,10 @@ Invoke-Step `
 
 Invoke-Step `
     -Description "Delete Windows services ($WatchdogName, $ServiceName)" `
-    -DisplayCommand "sc.exe delete `"$WatchdogName`"; sc.exe delete `"$ServiceName`"" `
+    -DisplayCommands @(
+        "sc.exe delete `"$WatchdogName`"",
+        "sc.exe delete `"$ServiceName`""
+    ) `
     -Action {
         & sc.exe query $WatchdogName *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -228,8 +242,25 @@ Invoke-Step `
     }
 
 Invoke-Step `
-    -Description "Restore standard ACLs on InstallDir and DataDir (for clean removal)" `
-    -DisplayCommand "icacls.exe `"$InstallDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"; icacls.exe `"$DataDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"" `
+    -Description "Stop running guard-tray.exe and remove HKLM Run autostart entry" `
+    -DisplayCommands @(
+        "Get-Process -Name 'guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force",
+        "Remove-ItemProperty -Path `"$TrayRunKeyPath`" -Name `"$TrayRunValueName`" -ErrorAction SilentlyContinue"
+    ) `
+    -Action {
+        Get-Process -Name "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+        Remove-ItemProperty -Path $TrayRunKeyPath -Name $TrayRunValueName -ErrorAction SilentlyContinue
+    }
+
+Invoke-Step `
+    -Description "Restore standard ACLs and reset child ACLs on InstallDir and DataDir" `
+    -DisplayCommands @(
+        "icacls.exe `"$InstallDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"",
+        "icacls.exe `"$InstallDir\*`" /reset /T /C",
+        "icacls.exe `"$DataDir`" /inheritance:e /grant:r `"${SidSystem}:(OI)(CI)F`" `"${SidAdmins}:(OI)(CI)F`"",
+        "icacls.exe `"$DataDir\*`" /reset /T /C"
+    ) `
     -Action {
         foreach ($dir in @($InstallDir, $DataDir)) {
             if (Test-Path -LiteralPath $dir) {
@@ -241,7 +272,7 @@ Invoke-Step `
 
 Invoke-Step `
     -Description "Remove stale stand-down.json and .hardened marker" `
-    -DisplayCommand "Remove-Item -Force -LiteralPath `"$StandDownPath`", `"$HardenedMarkerPath`"" `
+    -DisplayCommands @("Remove-Item -Force -LiteralPath `"$StandDownPath`", `"$HardenedMarkerPath`"") `
     -Action {
         foreach ($f in @($StandDownPath, $HardenedMarkerPath)) {
             if (Test-Path -LiteralPath $f) {
@@ -253,7 +284,7 @@ Invoke-Step `
 if (-not $KeepInstallDir) {
     Invoke-Step `
         -Description "Remove install directory" `
-        -DisplayCommand "Remove-Item -Recurse -Force -LiteralPath `"$InstallDir`"" `
+        -DisplayCommands @("Remove-Item -Recurse -Force -LiteralPath `"$InstallDir`"") `
         -Action {
             if (Test-Path -LiteralPath $InstallDir) {
                 Remove-Item -Recurse -Force -LiteralPath $InstallDir
@@ -264,7 +295,7 @@ if (-not $KeepInstallDir) {
 if ($RemoveManagedHosts) {
     Invoke-Step `
         -Description "Strip Desktop Guardian managed block from hosts and flush DNS" `
-        -DisplayCommand "Remove section [$BeginMarker .. $EndMarker] from `"$HostsPath`"; ipconfig /flushdns" `
+        -DisplayCommands @("Remove section [$BeginMarker .. $EndMarker] from `"$HostsPath`"", "ipconfig /flushdns") `
         -Action {
             if (Test-Path -LiteralPath $HostsPath) {
                 $lines = [System.IO.File]::ReadAllLines($HostsPath)
@@ -294,7 +325,7 @@ if ($RemoveDoHPolicies) {
     )
     Invoke-Step `
         -Description "Remove managed browser DoH policy values from HKLM" `
-        -DisplayCommand "Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi, Firefox (Enabled, Locked)" `
+        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi, Firefox (Enabled, Locked)") `
         -Action {
             foreach ($item in $PolicyTargets) {
                 if (Test-Path -LiteralPath $item.Path) {
@@ -304,10 +335,27 @@ if ($RemoveDoHPolicies) {
         }
 }
 
+if ($RemoveSafeDns) {
+    Invoke-Step `
+        -Description "Reset active non-virtual network adapters back to automatic (DHCP) DNS" `
+        -DisplayCommands @(
+            "Get-NetAdapter | Where-Object { `$_.Status -eq 'Up' -and -not `$_.Virtual } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex `$_.ifIndex -ResetServerAddresses }",
+            "ipconfig /flushdns"
+        ) `
+        -Action {
+            $adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and -not $_.Virtual }
+            foreach ($ad in $adapters) {
+                Write-Host "         Resetting DNS on adapter '$($ad.Name)' (ifIndex=$($ad.ifIndex))"
+                Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses
+            }
+            & ipconfig /flushdns | Out-Null
+        }
+}
+
 if ($RemoveData) {
     Invoke-Step `
         -Description "Remove data directory (keys, backups, logs)" `
-        -DisplayCommand "Remove-Item -Recurse -Force -LiteralPath `"$DataDir`"" `
+        -DisplayCommands @("Remove-Item -Recurse -Force -LiteralPath `"$DataDir`"") `
         -Action {
             if (Test-Path -LiteralPath $DataDir) {
                 Remove-Item -Recurse -Force -LiteralPath $DataDir
@@ -317,7 +365,7 @@ if ($RemoveData) {
 
 Write-Host ""
 if ($DryRun) {
-    Write-Host "Dry-run complete. No services, ACLs, DACLs, files, or registry keys were modified."
+    Write-Host "Dry-run complete. No services, ACLs, DACLs, DNS settings, files, or registry keys were modified."
 } else {
     Write-Host "Uninstall complete."
 }

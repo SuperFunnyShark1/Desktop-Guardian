@@ -89,7 +89,13 @@ fn obtain_unlock_token(pipe_name: &str, action: ProtectedAction) -> Result<Strin
         other => return Err(format!("unexpected response: {other:?}")),
     };
 
+    if !prompt.title.is_empty() {
+        println!("=== {} ===", prompt.title);
+    }
     println!("{}", prompt.prompt);
+    if prompt.min_seconds > 0 {
+        println!("(Minimum reflection timer: {} second(s))", prompt.min_seconds);
+    }
     print!("Response: ");
     io::stdout().flush().map_err(|e| e.to_string())?;
 
@@ -99,16 +105,30 @@ fn obtain_unlock_token(pipe_name: &str, action: ProtectedAction) -> Result<Strin
         .read_line(&mut line)
         .map_err(|e| format!("failed to read challenge response: {e}"))?;
 
-    match call_pipe(
-        pipe_name,
-        Request::VerifyChallenge {
-            challenge_id: prompt.challenge_id,
-            response: line,
-        },
-    )? {
-        Response::TokenIssued(issued) => Ok(issued.token),
-        Response::Error { code, message } => Err(format!("[{code}] {message}")),
-        other => Err(format!("unexpected response: {other:?}")),
+    loop {
+        match call_pipe(
+            pipe_name,
+            Request::VerifyChallenge {
+                challenge_id: prompt.challenge_id.clone(),
+                response: line.clone(),
+            },
+        )? {
+            Response::TokenIssued(issued) => return Ok(issued.token),
+            Response::Error { code, message }
+                if code == "challenge_failed" && message.starts_with("please wait ") =>
+            {
+                println!("{message}");
+                print!("Press Enter when ready to retry: ");
+                io::stdout().flush().map_err(|e| e.to_string())?;
+                let mut _dummy = String::new();
+                io::stdin()
+                    .lock()
+                    .read_line(&mut _dummy)
+                    .map_err(|e| format!("failed to wait for retry: {e}"))?;
+            }
+            Response::Error { code, message } => return Err(format!("[{code}] {message}")),
+            other => return Err(format!("unexpected response: {other:?}")),
+        }
     }
 }
 

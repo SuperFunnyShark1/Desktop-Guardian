@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
-use shared::challenge::{ChallengeManager, ExactTextChallenge, ProtectedAction};
+use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
 use shared::domain::normalize_domain;
 use shared::hmac_util::{generate_nonce_hex, load_or_create_key, SignedEnvelope};
 use shared::ipc::{
@@ -261,7 +261,7 @@ impl GuardState {
             key,
             config,
             config_hmac_valid,
-            challenges: ChallengeManager::new(Box::new(ExactTextChallenge::default())),
+            challenges: ChallengeManager::new(Box::new(JsonBankChallenge::embedded())),
             tokens: TokenStore::default(),
             hosts,
             doh,
