@@ -24,4 +24,5 @@ dev-data/
 local-data/
 stand-down.json
 blocklist.local.json
+*.backup.json
 *.bak

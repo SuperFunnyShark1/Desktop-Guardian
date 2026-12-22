@@ -65,6 +65,22 @@ pub struct ServiceStatus {
     pub config_hmac_valid: bool,
     pub active_stand_down: Option<String>,
     pub data_dir: String,
+    #[serde(default)]
+    pub hosts_target: String,
+    #[serde(default)]
+    pub hosts_status: String,
+    #[serde(default)]
+    pub doh_status: String,
+    #[serde(default)]
+    pub steam_running: bool,
+    #[serde(default)]
+    pub steam_pids: Vec<u32>,
+    #[serde(default)]
+    pub steam_policy_status: String,
+    #[serde(default)]
+    pub last_integrity_check: Option<u64>,
+    #[serde(default)]
+    pub check_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -142,6 +142,21 @@ fn main() {
                 if let Some(sd) = &st.active_stand_down {
                     println!("Stand-down state:  {sd}");
                 }
+                println!("Hosts target:      {}", st.hosts_target);
+                println!("Hosts status:      {}", st.hosts_status);
+                println!("DoH status:        {}", st.doh_status);
+                if st.steam_running {
+                    println!("Steam watcher:     running (pids={:?})", st.steam_pids);
+                } else {
+                    println!("Steam watcher:     not running");
+                }
+                println!("Steam hook:        {}", st.steam_policy_status);
+                if let Some(ts) = st.last_integrity_check {
+                    println!(
+                        "Integrity check:   last={} (interval={}s)",
+                        ts, st.check_interval_secs
+                    );
+                }
                 println!("Data dir:          {}", st.data_dir);
                 Ok(())
             }
