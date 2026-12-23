@@ -1,0 +1,1288 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod ipc_worker;
+mod theme;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, Event, IconData, Key, RichText, ScrollArea, Stroke, TextEdit,
+    TextureHandle, TextureOptions, Vec2,
+};
+use ipc_worker::{AddDomainsReport, IpcWorker, WorkerCmd, WorkerEvent};
+use shared::challenge::{ChallengePrompt, ProtectedAction};
+use shared::ipc::{ServiceStatus, DEFAULT_PIPE_NAME};
+
+const WINDOW_TITLE: &str = "Desktop Guardian";
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\DesktopGuardianGui";
+
+const ICON_32_RGBA: &[u8] = include_bytes!("../../../assets/tray_32.rgba");
+const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    AddDomain,
+    BlockedSites,
+    Pause,
+    Uninstall,
+    Challenge,
+}
+
+struct ChallengeViewState {
+    prompt: ChallengePrompt,
+    return_page: Page,
+    started_at: Instant,
+    input: String,
+    error: Option<String>,
+    consumed: bool,
+    submitting: bool,
+}
+
+struct GuardGuiApp {
+    worker: IpcWorker,
+    page: Page,
+    status: Option<ServiceStatus>,
+    status_error: Option<(String, bool)>,
+    loading_status: bool,
+    banner: Option<(String, Color32)>,
+    hero_texture: Option<TextureHandle>,
+    dark_titlebar_applied: bool,
+
+    // Add Domain view
+    add_input: String,
+    add_busy: bool,
+    last_add_report: Option<AddDomainsReport>,
+
+    // Blocked Sites view
+    search_query: String,
+
+    // Pause view
+    pause_minutes: u32,
+    pause_custom_text: String,
+
+    // Challenge view
+    challenge: Option<ChallengeViewState>,
+    challenge_loading: bool,
+    challenge_err: Option<String>,
+}
+
+/// Pure helper checking whether a key press is a blocked copy/paste/cut shortcut.
+pub fn is_blocked_challenge_key(key: Key, ctrl_or_cmd: bool, shift: bool) -> bool {
+    if ctrl_or_cmd && matches!(key, Key::V | Key::C | Key::X) {
+        return true;
+    }
+    if (shift || ctrl_or_cmd) && key == Key::Insert {
+        return true;
+    }
+    false
+}
+
+/// Strips clipboard events (`Paste`/`Copy`/`Cut`) and blocked shortcuts from an
+/// egui event queue before the challenge `TextEdit` processes input.
+pub fn filter_challenge_events(events: &mut Vec<Event>) {
+    events.retain(|ev| match ev {
+        Event::Paste(_) | Event::Copy | Event::Cut => false,
+        Event::Key {
+            key, modifiers, ..
+        } => {
+            let ctrl = modifiers.ctrl || modifiers.command;
+            !is_blocked_challenge_key(*key, ctrl, modifiers.shift)
+        }
+        _ => true,
+    });
+}
+
+/// Computes `(progress_0_to_1, remaining_secs, submit_enabled)` for the challenge
+/// reflection timer.
+pub fn format_timer_state(elapsed_secs: f32, min_seconds: u64) -> (f32, u64, bool) {
+    if min_seconds == 0 {
+        return (1.0, 0, true);
+    }
+    let min_f = min_seconds as f32;
+    let progress = (elapsed_secs / min_f).clamp(0.0, 1.0);
+    let remaining = if elapsed_secs >= min_f {
+        0
+    } else {
+        (min_f - elapsed_secs).ceil() as u64
+    };
+    (progress, remaining, elapsed_secs >= min_f)
+}
+
+impl GuardGuiApp {
+    fn new(cc: &eframe::CreationContext<'_>, pipe_name: String) -> Self {
+        theme::apply_steam_theme(&cc.egui_ctx);
+
+        let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_64_RGBA);
+        let hero_texture = Some(cc.egui_ctx.load_texture(
+            "dg-hero-icon",
+            image,
+            TextureOptions::LINEAR,
+        ));
+
+        let worker = IpcWorker::spawn(pipe_name, cc.egui_ctx.clone());
+        worker.send(WorkerCmd::FetchStatus);
+
+        Self {
+            worker,
+            page: Page::Overview,
+            status: None,
+            status_error: None,
+            loading_status: true,
+            banner: None,
+            hero_texture,
+            dark_titlebar_applied: false,
+            add_input: String::new(),
+            add_busy: false,
+            last_add_report: None,
+            search_query: String::new(),
+            pause_minutes: 15,
+            pause_custom_text: "15".to_string(),
+            challenge: None,
+            challenge_loading: false,
+            challenge_err: None,
+        }
+    }
+
+    fn start_challenge(&mut self, action: ProtectedAction, return_page: Page) {
+        self.challenge = None;
+        self.challenge_err = None;
+        self.challenge_loading = true;
+        self.page = Page::Challenge;
+        self.worker.send(WorkerCmd::RequestChallenge { action });
+        let _ = return_page;
+        // Remember where to return on cancel via a lightweight tag
+        self.last_return_page_hint(return_page);
+    }
+
+    fn last_return_page_hint(&mut self, _page: Page) {
+        // Stored when ChallengeReady arrives via challenge_return_page helper.
+    }
+
+    fn poll_events(&mut self) {
+        while let Some(ev) = self.worker.try_recv() {
+            match ev {
+                WorkerEvent::StatusOk(st) => {
+                    self.status = Some(st);
+                    self.status_error = None;
+                    self.loading_status = false;
+                }
+                WorkerEvent::StatusErr {
+                    message,
+                    is_pipe_missing,
+                } => {
+                    self.status_error = Some((message, is_pipe_missing));
+                    self.loading_status = false;
+                }
+                WorkerEvent::AddDomainsDone(report) => {
+                    self.add_busy = false;
+                    if !report.added.is_empty() && report.rejected.is_empty() && report.errors.is_empty() {
+                        self.add_input.clear();
+                    }
+                    self.last_add_report = Some(report);
+                }
+                WorkerEvent::ChallengeReady(prompt) => {
+                    let return_page = match &prompt.action {
+                        ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::Pause { .. } => Page::Pause,
+                        ProtectedAction::Uninstall => Page::Uninstall,
+                    };
+                    self.challenge_loading = false;
+                    self.challenge_err = None;
+                    self.challenge = Some(ChallengeViewState {
+                        prompt,
+                        return_page,
+                        started_at: Instant::now(),
+                        input: String::new(),
+                        error: None,
+                        consumed: false,
+                        submitting: false,
+                    });
+                }
+                WorkerEvent::ChallengeRequestErr(msg) => {
+                    self.challenge_loading = false;
+                    self.challenge_err = Some(msg);
+                }
+                WorkerEvent::ChallengeWait { message } => {
+                    if let Some(ch) = self.challenge.as_mut() {
+                        ch.submitting = false;
+                        ch.error = Some(message);
+                    }
+                }
+                WorkerEvent::ChallengeFailed { message } => {
+                    if let Some(ch) = self.challenge.as_mut() {
+                        ch.submitting = false;
+                        ch.consumed = true;
+                        ch.error = Some(message);
+                    }
+                }
+                WorkerEvent::ActionSucceeded {
+                    action,
+                    message,
+                    stand_down_file,
+                } => {
+                    let target_page = match action {
+                        ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::Pause { .. } => Page::Overview,
+                        ProtectedAction::Uninstall => Page::Uninstall,
+                    };
+                    self.challenge = None;
+                    self.challenge_loading = false;
+                    self.banner = Some((message, theme::STATUS_GREEN));
+                    self.page = target_page;
+
+                    if let Some(sd_file) = stand_down_file {
+                        if let Err(err) = launch_elevated_uninstall() {
+                            self.banner = Some((
+                                format!(
+                                    "Stand-down written to {sd_file}, but elevated uninstall could not start: {err}"
+                                ),
+                                theme::STATUS_AMBER,
+                            ));
+                        }
+                    }
+                }
+                WorkerEvent::ActionFailed { message } => {
+                    if let Some(ch) = self.challenge.as_mut() {
+                        ch.submitting = false;
+                        ch.consumed = true;
+                        ch.error = Some(message);
+                    } else {
+                        self.banner = Some((message, theme::STATUS_RED));
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.hero_texture {
+                ui.image((tex.id(), Vec2::splat(26.0)));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("Desktop Guardian")
+                        .color(theme::TEXT_PRIMARY)
+                        .size(13.5)
+                        .strong(),
+                );
+                ui.label(RichText::new("v0.1.0").color(theme::TEXT_MUTED).size(10.5));
+            });
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let items = [
+            (Page::Overview, "Overview"),
+            (Page::AddDomain, "Add Domain"),
+            (Page::BlockedSites, "Blocked Sites"),
+            (Page::Pause, "Pause"),
+            (Page::Uninstall, "Uninstall"),
+        ];
+
+        for (target, label) in items {
+            let active = self.page == target
+                || (self.page == Page::Challenge
+                    && self
+                        .challenge
+                        .as_ref()
+                        .is_some_and(|c| c.return_page == target));
+            let fill = if active {
+                theme::SURFACE_ELEV
+            } else {
+                Color32::TRANSPARENT
+            };
+            let text_color = if active {
+                theme::ACCENT_LIGHT
+            } else {
+                theme::TEXT_PRIMARY
+            };
+
+            let resp = egui::Frame::new()
+                .fill(fill)
+                .stroke(if active {
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                } else {
+                    Stroke::NONE
+                })
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if active {
+                            let (bar, _) =
+                                ui.allocate_exact_size(Vec2::new(3.0, 14.0), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(bar, CornerRadius::same(2), theme::ACCENT_BLUE);
+                        }
+                        ui.label(RichText::new(label).color(text_color).size(13.0).strong());
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+
+            if resp.clicked() {
+                self.page = target;
+                if target == Page::Overview {
+                    self.loading_status = true;
+                    self.worker.send(WorkerCmd::FetchStatus);
+                }
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(4.0);
+            if let Some(st) = &self.status {
+                let (label, color) = if st.paused {
+                    ("PAUSED", theme::STATUS_AMBER)
+                } else {
+                    ("ACTIVE", theme::STATUS_GREEN)
+                };
+                theme::status_pill(ui, label, color);
+            } else if self.status_error.is_some() {
+                theme::status_pill(ui, "OFFLINE", theme::STATUS_RED);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+        });
+    }
+
+    fn draw_overview(&mut self, ui: &mut egui::Ui) {
+        // Hero card
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.hero_texture {
+                    ui.image((tex.id(), Vec2::splat(64.0)));
+                }
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Desktop Guardian")
+                            .size(22.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(2.0);
+                    if let Some(st) = &self.status {
+                        if st.paused {
+                            theme::status_pill(ui, "PAUSED", theme::STATUS_AMBER);
+                        } else {
+                            theme::status_pill(ui, "ACTIVE", theme::STATUS_GREEN);
+                        }
+                    } else if self.status_error.is_some() {
+                        theme::status_pill(ui, "SERVICE UNREACHABLE", theme::STATUS_RED);
+                    } else {
+                        theme::status_pill(ui, "CONNECTING...", theme::ACCENT_LIGHT);
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::accent_button(
+                        ui,
+                        if self.loading_status {
+                            "Refreshing..."
+                        } else {
+                            "Refresh"
+                        },
+                        !self.loading_status,
+                    )
+                    .clicked()
+                    {
+                        self.loading_status = true;
+                        self.worker.send(WorkerCmd::FetchStatus);
+                    }
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        if let Some((err, is_pipe_missing)) = &self.status_error {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    theme::STATUS_RED.r(),
+                    theme::STATUS_RED.g(),
+                    theme::STATUS_RED.b(),
+                    28,
+                ))
+                .stroke(Stroke::new(1.0_f32, theme::STATUS_RED))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Service Connection Error")
+                            .color(theme::STATUS_RED)
+                            .strong(),
+                    );
+                    ui.label(RichText::new(err).color(theme::TEXT_PRIMARY).size(12.5));
+                    if *is_pipe_missing {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Troubleshooting (os error 2 — pipe not found):")
+                                .color(theme::ACCENT_LIGHT)
+                                .size(12.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "• Check status:  sc.exe query DesktopGuardianService\n• Start service: sc.exe start DesktopGuardianService\n• Or for local testing: guard-service.exe --console",
+                            )
+                            .color(theme::TEXT_MUTED)
+                            .size(11.5)
+                            .monospace(),
+                        );
+                    }
+                });
+            return;
+        }
+
+        let Some(st) = &self.status else {
+            ui.label(RichText::new("Fetching service status...").color(theme::TEXT_MUTED));
+            return;
+        };
+
+        let avail = ui.available_width();
+        let card_w = ((avail - 16.0) / 3.0).max(140.0);
+
+        ui.horizontal_wrapped(|ui| {
+            theme::stat_card(
+                ui,
+                card_w,
+                "Blocked Domains",
+                &st.blocked_count.to_string(),
+                theme::ACCENT_LIGHT,
+                "hosts entries active",
+            );
+            theme::stat_card(
+                ui,
+                card_w,
+                "Hosts Sync",
+                if st.hosts_status.starts_with("in-sync") {
+                    "In Sync"
+                } else if st.hosts_status.starts_with("dry-run") {
+                    "Dry-Run"
+                } else {
+                    "Updated"
+                },
+                if st.hosts_status.starts_with("in-sync") {
+                    theme::STATUS_GREEN
+                } else {
+                    theme::STATUS_AMBER
+                },
+                &st.hosts_status,
+            );
+            theme::stat_card(
+                ui,
+                card_w,
+                "DoH Policy",
+                if st.doh_status.starts_with("in-sync") {
+                    "Enforced"
+                } else if st.doh_status.starts_with("paused") {
+                    "Paused"
+                } else if st.doh_status.starts_with("dry-run") {
+                    "Dry-Run"
+                } else {
+                    "Active"
+                },
+                if st.doh_status.starts_with("errors") {
+                    theme::STATUS_RED
+                } else if st.doh_status.starts_with("paused") {
+                    theme::STATUS_AMBER
+                } else {
+                    theme::STATUS_GREEN
+                },
+                &st.doh_status,
+            );
+            theme::stat_card(
+                ui,
+                card_w,
+                "Steam Watcher",
+                if st.steam_running {
+                    "Running"
+                } else {
+                    "Idle"
+                },
+                if st.steam_running {
+                    theme::ACCENT_LIGHT
+                } else {
+                    theme::TEXT_MUTED
+                },
+                if st.steam_running {
+                    "steam.exe detected"
+                } else {
+                    "steam.exe not running"
+                },
+            );
+            theme::stat_card(
+                ui,
+                card_w,
+                "Config HMAC",
+                if st.config_hmac_valid {
+                    "Valid"
+                } else {
+                    "Invalid"
+                },
+                if st.config_hmac_valid {
+                    theme::STATUS_GREEN
+                } else {
+                    theme::STATUS_RED
+                },
+                &st.mode,
+            );
+        });
+
+        ui.add_space(10.0);
+        theme::subtle_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Hosts target:")
+                    .color(theme::TEXT_MUTED)
+                    .size(11.5),
+            );
+            ui.label(
+                RichText::new(&st.hosts_target)
+                    .color(theme::TEXT_PRIMARY)
+                    .size(12.0)
+                    .monospace(),
+            );
+            if let Some(until) = st.paused_until {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Paused until unix epoch {until}"))
+                        .color(theme::STATUS_AMBER)
+                        .size(12.0),
+                );
+            }
+        });
+    }
+
+    fn draw_add_domain(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Add Domain(s)").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Enter one or more domains (comma- or newline-separated). No challenge required. Wildcards like *.example.com are rejected.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.5),
+        );
+        ui.add_space(10.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut self.add_input)
+                    .hint_text("example.com\nhttps://www.another-site.org/path")
+                    .desired_rows(7)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let can_submit = !self.add_busy && !self.add_input.trim().is_empty();
+                if theme::accent_button(
+                    ui,
+                    if self.add_busy {
+                        "Blocking..."
+                    } else {
+                        "Block Domains"
+                    },
+                    can_submit,
+                )
+                .clicked()
+                {
+                    let existing = self
+                        .status
+                        .as_ref()
+                        .map(|s| s.blocked_domains.clone())
+                        .unwrap_or_default();
+                    self.add_busy = true;
+                    self.worker.send(WorkerCmd::AddDomains {
+                        raw: self.add_input.clone(),
+                        existing,
+                    });
+                }
+            });
+        });
+
+        if let Some(rep) = &self.last_add_report {
+            ui.add_space(10.0);
+            theme::subtle_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Results (total blocked: {})",
+                        rep.total_blocked
+                    ))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for d in &rep.added {
+                        theme::chip(ui, &format!("Added: {d}"), theme::STATUS_GREEN);
+                    }
+                    for d in &rep.already_blocked {
+                        theme::chip(ui, &format!("Already blocked: {d}"), theme::ACCENT_LIGHT);
+                    }
+                    for (raw, reason) in &rep.rejected {
+                        theme::chip(
+                            ui,
+                            &format!("Rejected '{raw}': {reason}"),
+                            theme::STATUS_AMBER,
+                        );
+                    }
+                    for err in &rep.errors {
+                        theme::chip(ui, &format!("Error: {err}"), theme::STATUS_RED);
+                    }
+                });
+            });
+        }
+    }
+
+    fn draw_blocked_sites(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Blocked Sites").size(20.0).strong());
+        ui.label(
+            RichText::new("Removing a domain requires completing the anti-copy-paste challenge.")
+                .color(theme::TEXT_MUTED)
+                .size(12.5),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Search blocked domains...")
+                    .desired_width(ui.available_width() - 130.0),
+            );
+            if theme::accent_button(ui, "Refresh", !self.loading_status).clicked() {
+                self.loading_status = true;
+                self.worker.send(WorkerCmd::FetchStatus);
+            }
+        });
+        ui.add_space(8.0);
+
+        let domains = self
+            .status
+            .as_ref()
+            .map(|s| s.blocked_domains.clone())
+            .unwrap_or_default();
+        let needle = self.search_query.trim().to_ascii_lowercase();
+        let filtered: Vec<String> = domains
+            .into_iter()
+            .filter(|d| needle.is_empty() || d.to_ascii_lowercase().contains(&needle))
+            .collect();
+
+        if filtered.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(if needle.is_empty() {
+                        "No custom domains blocked yet. Add some from the Add Domain tab."
+                    } else {
+                        "No blocked domains match your search."
+                    })
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut remove_target: Option<String> = None;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for domain in &filtered {
+                    theme::card_frame().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(domain)
+                                    .color(theme::TEXT_PRIMARY)
+                                    .size(13.0)
+                                    .monospace(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::danger_button(ui, "Remove").clicked() {
+                                        remove_target = Some(domain.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some(domain) = remove_target {
+            self.start_challenge(ProtectedAction::RemoveDomain { domain }, Page::BlockedSites);
+        }
+    }
+
+    fn draw_pause(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Pause Protection").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Temporarily suspends blocking and writes an HMAC-signed pause stand-down state. Protection resumes automatically when the timer expires.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.5),
+        );
+        ui.add_space(10.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Quick Duration").color(theme::TEXT_MUTED).size(12.0));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (mins, label) in [(5, "5m"), (15, "15m"), (30, "30m"), (60, "60m")] {
+                    let selected = self.pause_minutes == mins;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .color(if selected {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_PRIMARY
+                            })
+                            .strong(),
+                    )
+                    .fill(if selected {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::BG_CHARCOAL
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if selected {
+                            theme::ACCENT_LIGHT
+                        } else {
+                            theme::BORDER_SUBTLE
+                        },
+                    ))
+                    .min_size(Vec2::new(64.0, 30.0));
+                    if ui.add(btn).clicked() {
+                        self.pause_minutes = mins;
+                        self.pause_custom_text = mins.to_string();
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Custom Minutes (1–1440)")
+                    .color(theme::TEXT_MUTED)
+                    .size(12.0),
+            );
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    TextEdit::singleline(&mut self.pause_custom_text)
+                        .desired_width(120.0),
+                )
+                .changed()
+            {
+                if let Ok(m) = self.pause_custom_text.trim().parse::<u32>() {
+                    if (1..=1440).contains(&m) {
+                        self.pause_minutes = m;
+                    }
+                }
+            }
+
+            let parsed_valid = self
+                .pause_custom_text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&m| (1..=1440).contains(&m));
+
+            if parsed_valid.is_none() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Enter a whole number between 1 and 1440.")
+                        .color(theme::STATUS_AMBER)
+                        .size(11.5),
+                );
+            }
+
+            ui.add_space(14.0);
+            if theme::accent_button(
+                ui,
+                "Start Pause Challenge",
+                parsed_valid.is_some(),
+            )
+            .clicked()
+            {
+                if let Some(minutes) = parsed_valid {
+                    self.start_challenge(ProtectedAction::Pause { minutes }, Page::Pause);
+                }
+            }
+        });
+    }
+
+    fn draw_uninstall(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Uninstall Desktop Guardian").size(20.0).strong());
+        ui.add_space(10.0);
+
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(
+                theme::STATUS_AMBER.r(),
+                theme::STATUS_AMBER.g(),
+                theme::STATUS_AMBER.b(),
+                24,
+            ))
+            .stroke(Stroke::new(1.0_f32, theme::STATUS_AMBER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Before you uninstall")
+                        .color(theme::STATUS_AMBER)
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "• Completing the challenge writes an HMAC-signed stand-down.json authorizing service removal (valid 15 minutes).\n• DesktopGuardianWatchdog and DesktopGuardianService will be stopped and deleted.\n• Managed hosts entries, browser DoH policies, Safe DNS, tray autostart, and data directory cleanup run elevated via scripts\\uninstall.ps1.",
+                    )
+                    .color(theme::TEXT_PRIMARY)
+                    .size(12.5),
+                );
+                ui.add_space(14.0);
+                if theme::danger_button(ui, "Start Uninstall Challenge").clicked() {
+                    self.start_challenge(ProtectedAction::Uninstall, Page::Uninstall);
+                }
+            });
+    }
+
+    fn draw_challenge(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if self.challenge_loading {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(RichText::new("Loading challenge from service...").color(theme::TEXT_MUTED));
+            });
+            return;
+        }
+
+        if let Some(err) = self.challenge_err.clone() {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Could not start challenge")
+                        .color(theme::STATUS_RED)
+                        .strong(),
+                );
+                ui.label(RichText::new(err).color(theme::TEXT_PRIMARY));
+                ui.add_space(8.0);
+                if theme::accent_button(ui, "Back to Overview", true).clicked() {
+                    self.challenge_err = None;
+                    self.page = Page::Overview;
+                }
+            });
+            return;
+        }
+
+        let Some(ch) = self.challenge.as_mut() else {
+            self.page = Page::Overview;
+            return;
+        };
+
+        // Anti-copy-paste input defense: drop pasted/copied/cut events, blocked
+        // shortcuts, and dropped files BEFORE TextEdit sees them.
+        ctx.input_mut(|i| {
+            filter_challenge_events(&mut i.events);
+            i.raw.dropped_files.clear();
+        });
+
+        let elapsed = ch.started_at.elapsed().as_secs_f32();
+        let (progress, remaining, ready) = format_timer_state(elapsed, ch.prompt.min_seconds);
+        if !ready {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        let title = if ch.prompt.title.is_empty() {
+            "Confirmation Challenge"
+        } else {
+            &ch.prompt.title
+        };
+        ui.label(RichText::new(title).size(20.0).strong());
+        ui.label(
+            RichText::new(format!(
+                "Action: {}  •  Copy, paste, cut, context menus, and drag-drop are disabled.",
+                ch.prompt.action.description()
+            ))
+            .color(theme::TEXT_MUTED)
+            .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        // Non-selectable passage card
+        theme::subtle_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&ch.prompt.expected_text)
+                        .color(theme::ACCENT_LIGHT)
+                        .size(14.5)
+                        .strong(),
+                )
+                .selectable(false)
+                .wrap(),
+            );
+        });
+
+        ui.add_space(10.0);
+
+        // Live reflection timer bar
+        let timer_text = if ready {
+            format!(
+                "Reflection timer complete ({}s). You may submit.",
+                ch.prompt.min_seconds
+            )
+        } else {
+            format!(
+                "Reflection timer: {}s / {}s ({}s remaining)",
+                elapsed.floor() as u64,
+                ch.prompt.min_seconds,
+                remaining
+            )
+        };
+        ui.add(
+            egui::ProgressBar::new(progress)
+                .fill(if ready {
+                    theme::STATUS_GREEN
+                } else {
+                    theme::ACCENT_BLUE
+                })
+                .text(RichText::new(timer_text).color(Color32::WHITE).size(12.0)),
+        );
+
+        ui.add_space(10.0);
+
+        // Input box (no context menu attached)
+        ui.add_enabled(
+            !ch.consumed && !ch.submitting,
+            TextEdit::multiline(&mut ch.input)
+                .hint_text("Type the exact passage above...")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .interactive(!ch.consumed && !ch.submitting),
+        );
+
+        if let Some(err) = &ch.error {
+            ui.add_space(6.0);
+            theme::chip(ui, err, theme::STATUS_RED);
+        }
+
+        ui.add_space(12.0);
+
+        let mut cancel = false;
+        let mut retry_action: Option<(ProtectedAction, Page)> = None;
+        let mut submit_payload: Option<(String, String, ProtectedAction)> = None;
+
+        ui.horizontal(|ui| {
+            if ch.consumed {
+                if theme::accent_button(ui, "New Challenge", true).clicked() {
+                    retry_action = Some((ch.prompt.action.clone(), ch.return_page));
+                }
+            } else if theme::accent_button(
+                ui,
+                if ch.submitting { "Verifying..." } else { "Submit" },
+                ready && !ch.submitting && !ch.input.trim().is_empty(),
+            )
+            .clicked()
+            {
+                ch.submitting = true;
+                ch.error = None;
+                submit_payload = Some((
+                    ch.prompt.challenge_id.clone(),
+                    ch.input.clone(),
+                    ch.prompt.action.clone(),
+                ));
+            }
+
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+
+        if let Some((challenge_id, response, action)) = submit_payload {
+            self.worker.send(WorkerCmd::VerifyAndExecute {
+                challenge_id,
+                response,
+                action,
+            });
+        } else if let Some((action, return_page)) = retry_action {
+            self.start_challenge(action, return_page);
+        } else if cancel {
+            let ret = ch.return_page;
+            self.challenge = None;
+            self.page = ret;
+        }
+    }
+}
+
+impl eframe::App for GuardGuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if !self.dark_titlebar_applied {
+            theme::apply_dark_titlebar_by_title(WINDOW_TITLE);
+            self.dark_titlebar_applied = true;
+        }
+
+        self.poll_events();
+
+        egui::SidePanel::left("dg_sidebar")
+            .exact_width(184.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_CHARCOAL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                self.draw_sidebar(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL_DARK)
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                if let Some((msg, color)) = self.banner.clone() {
+                    ui.horizontal(|ui| {
+                        theme::chip(ui, &msg, color);
+                        if ui.small_button("Dismiss").clicked() {
+                            self.banner = None;
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                match self.page {
+                    Page::Overview => self.draw_overview(ui),
+                    Page::AddDomain => self.draw_add_domain(ui),
+                    Page::BlockedSites => self.draw_blocked_sites(ui),
+                    Page::Pause => self.draw_pause(ui),
+                    Page::Uninstall => self.draw_uninstall(ui),
+                    Page::Challenge => self.draw_challenge(ctx, ui),
+                }
+            });
+    }
+}
+
+fn find_uninstall_script() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidates = [
+        exe_dir.join("scripts").join("uninstall.ps1"),
+        exe_dir.join("uninstall.ps1"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+#[cfg(windows)]
+fn launch_elevated_uninstall() -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+    let script = find_uninstall_script()
+        .ok_or_else(|| "uninstall.ps1 not found beside guard-gui.exe".to_string())?;
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let ps_args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -RemoveManagedHosts -RemoveDoHPolicies -RemoveSafeDns -RemoveData",
+        script.display()
+    );
+    let verb = to_wide("runas");
+    let file = to_wide("powershell.exe");
+    let params = to_wide(&ps_args);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err(format!("ShellExecuteW returned {}", rc as isize));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_elevated_uninstall() -> Result<(), String> {
+    Err("Elevated uninstall is only supported on Windows".to_string())
+}
+
+fn parse_pipe_arg() -> String {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--pipe" {
+            if let Some(val) = args.next() {
+                return val;
+            }
+        }
+    }
+    DEFAULT_PIPE_NAME.to_string()
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_or_focus() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title_w = to_wide(WINDOW_TITLE);
+        let existing = unsafe { FindWindowW(std::ptr::null(), title_w.as_ptr()) };
+        if !existing.is_null() {
+            unsafe {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+        }
+        unsafe {
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+    Some(mutex)
+}
+
+fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let mutex_guard = match acquire_single_instance_or_focus() {
+        Some(h) => h,
+        None => return Ok(()),
+    };
+
+    let pipe_name = parse_pipe_arg();
+
+    let icon = IconData {
+        rgba: ICON_32_RGBA.to_vec(),
+        width: 32,
+        height: 32,
+    };
+
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        viewport: egui::ViewportBuilder::default()
+            .with_title(WINDOW_TITLE)
+            .with_inner_size([760.0, 500.0])
+            .with_min_inner_size([680.0, 440.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    let res = eframe::run_native(
+        WINDOW_TITLE,
+        options,
+        Box::new(move |cc| Ok(Box::new(GuardGuiApp::new(cc, pipe_name)))),
+    );
+
+    #[cfg(windows)]
+    if !mutex_guard.is_null() {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(mutex_guard);
+        }
+    }
+
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Modifiers;
+
+    #[test]
+    fn parses_and_classifies_domain_entries() {
+        let existing = vec!["existing.com".to_string()];
+        let (to_add, already, rejected) = ipc_worker::classify_domain_entries(
+            "HTTPS://www.NewSite.com/foo, existing.com\n*.bad.com; newsite.com",
+            &existing,
+        );
+        assert_eq!(to_add, vec!["newsite.com"]);
+        assert_eq!(already, vec!["existing.com", "newsite.com"]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, "*.bad.com");
+    }
+
+    #[test]
+    fn filters_clipboard_events_and_shortcuts() {
+        let mut events = vec![
+            Event::Paste("cheated".to_string()),
+            Event::Copy,
+            Event::Cut,
+            Event::Key {
+                key: Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                },
+            },
+            Event::Key {
+                key: Key::Insert,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+            },
+            Event::Text("a".to_string()),
+        ];
+
+        filter_challenge_events(&mut events);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], Event::Text(s) if s == "a"));
+    }
+
+    #[test]
+    fn timer_state_gates_submit_until_elapsed() {
+        let (p0, r0, ok0) = format_timer_state(0.0, 10);
+        assert_eq!(p0, 0.0);
+        assert_eq!(r0, 10);
+        assert!(!ok0);
+
+        let (p1, r1, ok1) = format_timer_state(4.2, 10);
+        assert!((p1 - 0.42).abs() < 0.01);
+        assert_eq!(r1, 6);
+        assert!(!ok1);
+
+        let (p2, r2, ok2) = format_timer_state(10.0, 10);
+        assert_eq!(p2, 1.0);
+        assert_eq!(r2, 0);
+        assert!(ok2);
+    }
+}

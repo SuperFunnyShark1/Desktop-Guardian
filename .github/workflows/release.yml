@@ -39,7 +39,7 @@ jobs:
           if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          $bins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe")
+          $bins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe", "guard-gui.exe")
           $srcDir = "target/x86_64-pc-windows-msvc/release"
           foreach ($bin in $bins) {
             Copy-Item -Force -LiteralPath (Join-Path $srcDir $bin) -Destination (Join-Path $stageDir $bin)

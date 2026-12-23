@@ -242,13 +242,13 @@ Invoke-Step `
     }
 
 Invoke-Step `
-    -Description "Stop running guard-tray.exe and remove HKLM Run autostart entry" `
+    -Description "Stop running guard-gui.exe / guard-tray.exe and remove HKLM Run autostart entry" `
     -DisplayCommands @(
-        "Get-Process -Name 'guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force",
+        "Get-Process -Name 'guard-gui','guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force",
         "Remove-ItemProperty -Path `"$TrayRunKeyPath`" -Name `"$TrayRunValueName`" -ErrorAction SilentlyContinue"
     ) `
     -Action {
-        Get-Process -Name "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "guard-gui", "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
         Remove-ItemProperty -Path $TrayRunKeyPath -Name $TrayRunValueName -ErrorAction SilentlyContinue
     }

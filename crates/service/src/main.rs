@@ -876,13 +876,19 @@ mod win_service {
     }
 
     fn service_main(_arguments: Vec<OsString>) {
+        log_line("service_main entered.");
         let Some(cfg) = SERVICE_CONFIG.get().cloned() else {
+            log_error("service_main exiting: SERVICE_CONFIG was not initialized.");
             return;
         };
 
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
+            log_line(&format!("SCM control event received: {control_event:?}"));
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
+                    log_line(&format!(
+                        "Initiating shutdown due to SCM event: {control_event:?}"
+                    ));
                     STOP_FLAG.store(true, Ordering::SeqCst);
                     if let Some(lock) = ACTIVE_PIPE.get() {
                         if let Ok(pipe) = lock.lock() {
@@ -892,14 +898,17 @@ mod win_service {
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-                _ => ServiceControlHandlerResult::NotImplemented,
+                other => {
+                    log_line(&format!("Unhandled SCM control event: {other:?}"));
+                    ServiceControlHandlerResult::NotImplemented
+                }
             }
         };
 
         let status_handle = match service_control_handler::register(SERVICE_NAME, event_handler) {
             Ok(h) => h,
             Err(e) => {
-                log_error(&format!("failed to register SCM control handler: {e}"));
+                log_error(&format!("service_main exiting: failed to register SCM control handler: {e}"));
                 return;
             }
         };
@@ -914,7 +923,11 @@ mod win_service {
                 wait_hint: Duration::from_secs(10),
                 process_id: None,
             };
-            let _ = status_handle.set_service_status(status);
+            if let Err(e) = status_handle.set_service_status(status) {
+                log_error(&format!("set_service_status({state:?}) failed: {e}"));
+            } else {
+                log_line(&format!("Reported SCM state: {state:?} (exit_code={exit_code:?})"));
+            }
         };
 
         report(
@@ -931,11 +944,11 @@ mod win_service {
 
         let exit_code = match run_runtime(&cfg) {
             Ok(()) => {
-                log_line("guard-service stopped cleanly.");
+                log_line("guard-service exit reason: run_runtime returned Ok(()) cleanly.");
                 ServiceExitCode::NO_ERROR
             }
             Err(e) => {
-                log_error(&format!("guard-service terminated with error: {e}"));
+                log_error(&format!("guard-service exit reason: run_runtime error: {e}"));
                 ServiceExitCode::Win32(1)
             }
         };
@@ -950,7 +963,29 @@ mod win_service {
             ServiceControlAccept::empty(),
             exit_code,
         );
+        log_line(&format!("service_main returning (exit_code={exit_code:?})."));
     }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        log_error(&format!(
+            "PANIC on thread '{thread_name}' at {loc}: {payload}"
+        ));
+    }));
 }
 
 fn main() {
@@ -970,12 +1005,22 @@ fn main() {
     if cfg.service {
         let _ = fs::create_dir_all(&cfg.data_dir);
         let _ = LOG_FILE.set(Mutex::new(cfg.data_dir.join("guard-service.log")));
-        log_line(&format!("Starting Windows Service '{SERVICE_NAME}'..."));
+        install_panic_hook();
+        log_line(&format!(
+            "Starting Windows Service '{SERVICE_NAME}' (pid={}, data_dir='{}')...",
+            std::process::id(),
+            cfg.data_dir.display()
+        ));
         #[cfg(windows)]
         {
-            if let Err(e) = win_service::dispatch(cfg) {
-                log_error(&format!("service dispatcher failed: {e}"));
-                std::process::exit(1);
+            match win_service::dispatch(cfg) {
+                Ok(()) => {
+                    log_line("service_dispatcher::start returned Ok(()).");
+                }
+                Err(e) => {
+                    log_error(&format!("service_dispatcher::start failed (exit=1): {e}"));
+                    std::process::exit(1);
+                }
             }
             return;
         }

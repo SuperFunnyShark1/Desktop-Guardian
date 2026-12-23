@@ -42,3 +42,12 @@
   - `scripts/install.ps1 -DryRun -Enforce -Start -EnableSafeDns -Harden`
   - `scripts/install.ps1 -DryRun -EnableSafeDns -SafeDnsProfile Family`
   - `scripts/uninstall.ps1 -DryRun -RemoveManagedHosts -RemoveDoHPolicies -RemoveSafeDns -RemoveData`
+
+### Phase 6 — Steam-Inspired `guard-gui.exe` Dashboard & Service Exit Diagnostics
+- Split tray launcher (`crates/tray` -> `guard-tray.exe`) and on-demand dashboard (`crates/gui` -> `guard-gui.exe`, `eframe`/`egui` v0.31 `glow` backend, exits on close).
+- Generated `assets/icon_64.rgba` (16 KB) for a sharp Overview hero cat icon; embedded `assets/app_icon.ico` + `PerMonitorV2` manifest via `crates/gui/build.rs`.
+- Left sidebar views: `Overview`, `Add Domain`, `Blocked Sites`, `Pause`, `Uninstall`, and in-window anti-copy-paste `Challenge` view with live `min_seconds` progress bar.
+- Background worker thread (`crates/gui/src/ipc_worker.rs`) handles all Named Pipe IPC asynchronously with inline `os error 2` troubleshooting.
+- Added panic hooks, full SCM control event logging, and explicit exit-reason logging to `crates/service/src/main.rs` and `crates/watchdog/src/main.rs`.
+- Updated `Cargo.toml`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `.github/workflows/release.yml`, and `README.md`.
+- Verified: `cargo test --workspace --offline` (all passing), `cargo build --release --workspace --offline` (0 warnings), PowerShell AST + `-DryRun` checks passed. No `-Harden`, `-EnableSafeDns`, or running service changes were executed.

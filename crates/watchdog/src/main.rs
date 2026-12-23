@@ -464,18 +464,27 @@ mod win_service {
     }
 
     fn watchdog_main(_arguments: Vec<OsString>) {
+        log_line("watchdog_main entered.");
         let Some(cfg) = WATCHDOG_CONFIG.get().cloned() else {
+            log_error("watchdog_main exiting: WATCHDOG_CONFIG was not initialized.");
             return;
         };
 
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
+            log_line(&format!("SCM control event received: {control_event:?}"));
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
+                    log_line(&format!(
+                        "Initiating watchdog shutdown due to SCM event: {control_event:?}"
+                    ));
                     STOP_FLAG.store(true, Ordering::SeqCst);
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-                _ => ServiceControlHandlerResult::NotImplemented,
+                other => {
+                    log_line(&format!("Unhandled SCM control event: {other:?}"));
+                    ServiceControlHandlerResult::NotImplemented
+                }
             }
         };
 
@@ -483,7 +492,7 @@ mod win_service {
             match service_control_handler::register(WATCHDOG_SERVICE_NAME, event_handler) {
                 Ok(h) => h,
                 Err(e) => {
-                    log_error(&format!("failed to register watchdog SCM handler: {e}"));
+                    log_error(&format!("watchdog_main exiting: failed to register SCM handler: {e}"));
                     return;
                 }
             };
@@ -498,7 +507,11 @@ mod win_service {
                 wait_hint: Duration::from_secs(10),
                 process_id: None,
             };
-            let _ = status_handle.set_service_status(status);
+            if let Err(e) = status_handle.set_service_status(status) {
+                log_error(&format!("set_service_status({state:?}) failed: {e}"));
+            } else {
+                log_line(&format!("Reported SCM state: {state:?}"));
+            }
         };
 
         report(ServiceState::StartPending, ServiceControlAccept::empty());
@@ -508,11 +521,36 @@ mod win_service {
         );
 
         run_loop(&cfg);
-        log_line("guard-watchdog stopped cleanly.");
+        log_line(&format!(
+            "guard-watchdog exit reason: run_loop exited (stop_flag={}).",
+            STOP_FLAG.load(Ordering::SeqCst)
+        ));
 
         report(ServiceState::StopPending, ServiceControlAccept::empty());
         report(ServiceState::Stopped, ServiceControlAccept::empty());
+        log_line("watchdog_main returning.");
     }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        log_error(&format!(
+            "PANIC on thread '{thread_name}' at {loc}: {payload}"
+        ));
+    }));
 }
 
 fn main() {
@@ -532,12 +570,22 @@ fn main() {
     if cfg.service {
         let _ = fs::create_dir_all(&cfg.data_dir);
         let _ = LOG_FILE.set(Mutex::new(cfg.data_dir.join("guard-watchdog.log")));
-        log_line(&format!("Starting Windows Service '{WATCHDOG_SERVICE_NAME}'..."));
+        install_panic_hook();
+        log_line(&format!(
+            "Starting Windows Service '{WATCHDOG_SERVICE_NAME}' (pid={}, data_dir='{}')...",
+            std::process::id(),
+            cfg.data_dir.display()
+        ));
         #[cfg(windows)]
         {
-            if let Err(e) = win_service::dispatch(cfg) {
-                log_error(&format!("watchdog service dispatcher failed: {e}"));
-                std::process::exit(1);
+            match win_service::dispatch(cfg) {
+                Ok(()) => {
+                    log_line("watchdog service_dispatcher::start returned Ok(()).");
+                }
+                Err(e) => {
+                    log_error(&format!("watchdog service_dispatcher::start failed (exit=1): {e}"));
+                    std::process::exit(1);
+                }
             }
             return;
         }

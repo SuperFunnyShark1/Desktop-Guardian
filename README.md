@@ -4,12 +4,12 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 
 ## Features
 
-- **Low resource footprint:** Native Windows binaries (`guard-service.exe`, `guard-watchdog.exe`, `guard-client.exe`, and `guard-tray.exe`) with no Electron, WebView2, Docker, or Conda runtime.
+- **Low resource footprint:** Native Windows binaries (`guard-service.exe`, `guard-watchdog.exe`, `guard-client.exe`, `guard-tray.exe`, and `guard-gui.exe`) with no Electron, WebView2, Docker, or Conda runtime. `guard-gui.exe` runs on demand using `eframe`/`egui` with the lightweight `glow` backend and exits completely when closed.
 - **Browser-independent blocking:** Enforces a managed block section (`0.0.0.0` and `::`) in the Windows `hosts` file plus browser DNS-over-HTTPS (DoH) disable policies via `HKLM` for Chrome, Edge, Brave, Vivaldi, and Firefox (`Locked = 1`)—no removable browser extensions.
 - **Optional Safe DNS layer (`-EnableSafeDns`):** Configures active non-virtual network adapters to use CleanBrowsing's filtering DNS so adult sites are blocked immediately on fresh installs without committing personal domain lists to Git.
 - **Tamper resistance:** Dual Windows Services (`DesktopGuardianService` + `DesktopGuardianWatchdog`) running as `LocalSystem`, SCM auto-restart recovery (`sc failure`), HMAC-SHA256–signed config and stand-down state, atomic ACL-preserving `hosts` writes, and opt-in `-Harden` ACL/service-DACL lockdown.
 - **Challenge-gated actions:** Adding domains requires no challenge; removing domains, pausing protection, and uninstalling require passing a timed challenge stored in the portable `challenges/` folder (embedded at compile time via `include_str!`).
-- **System tray & anti-paste GUI:** Lightweight taskbar tray icon (`guard-tray.exe`, built with `tray-icon` v0.28.0 + native Win32 controls) for checking status, adding one or more custom domains, and completing challenges with copy/paste/cut/drag-drop disabled.
+- **System tray launcher & Steam-inspired dark dashboard:** Ultra-light `guard-tray.exe` stays in the taskbar (`HKLM\...\Run`). Left-click launches or focuses `guard-gui.exe` (dark sidebar dashboard with Overview, Add Domain, Blocked Sites, Pause, Uninstall, and an anti-copy-paste Challenge view). Right-click opens a tiny 2-item menu (`Open Desktop Guardian`, `Quit Tray`).
 - **Steam watcher:** Detects `steam.exe` through a pluggable `SteamPolicyCheck` hook without inventing undocumented `localconfig.vdf` keys.
 
 ## Architecture
@@ -19,12 +19,13 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 | `guard-service.exe` | Enforces `hosts`, DoH policies, integrity loop, Steam watcher, and Named Pipe IPC server | `LocalSystem` Windows Service |
 | `guard-watchdog.exe` | Monitors `DesktopGuardianService` and restarts it unless an HMAC-signed stand-down state is active | `LocalSystem` Windows Service |
 | `guard-client.exe` | Lightweight CLI for `status`, `add`, `remove`, `pause`, and `uninstall-token` | Standard / interactive user |
-| `guard-tray.exe` | Taskbar tray icon with Add Domain and anti-copy-paste challenge dialogs | Interactive user (HKLM Run) |
+| `guard-tray.exe` | Ultra-light taskbar launcher (left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
+| `guard-gui.exe` | On-demand Steam-inspired dark dashboard (`eframe`/`egui` `glow`, exits on close) | Interactive user (on demand) |
 
 ```text
 Desktop-Guardian/
 ├── Cargo.toml
-├── assets/              # App icon assets (multi-res .ico, 256px .png, 32px .rgba, source JPEG)
+├── assets/              # App icon assets (multi-res .ico, 256px .png, 32px/64px .rgba, source JPEG)
 ├── challenges/          # Portable challenge JSON schema (reusable in Android/other apps)
 │   ├── challenges.json
 │   └── README.md
@@ -33,7 +34,8 @@ Desktop-Guardian/
 │   ├── service/         # guard-service.exe
 │   ├── watchdog/        # guard-watchdog.exe
 │   ├── client/          # guard-client.exe
-│   └── tray/            # guard-tray.exe
+│   ├── tray/            # guard-tray.exe (lightweight launcher)
+│   └── gui/             # guard-gui.exe (Steam-inspired dark dashboard)
 ├── scripts/
 │   ├── install.ps1      # Supports -DryRun, -Enforce, -Start, -SourceDir, -EnableSafeDns, -Harden
 │   └── uninstall.ps1    # Supports -DryRun, HMAC stand-down check, -RemoveSafeDns, full cleanup

@@ -88,7 +88,7 @@ $SafeDnsServers = @{
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe")
+$RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe", "guard-gui.exe")
 
 function Test-AllBinsPresent {
     param([string]$Dir)
@@ -120,12 +120,14 @@ $SrcService = Join-Path $SourceDir "guard-service.exe"
 $SrcWatchdog = Join-Path $SourceDir "guard-watchdog.exe"
 $SrcClient = Join-Path $SourceDir "guard-client.exe"
 $SrcTray = Join-Path $SourceDir "guard-tray.exe"
+$SrcGui = Join-Path $SourceDir "guard-gui.exe"
 $SrcUninstall = Join-Path $PSScriptRoot "uninstall.ps1"
 
 $DstService = Join-Path $InstallDir "guard-service.exe"
 $DstWatchdog = Join-Path $InstallDir "guard-watchdog.exe"
 $DstClient = Join-Path $InstallDir "guard-client.exe"
 $DstTray = Join-Path $InstallDir "guard-tray.exe"
+$DstGui = Join-Path $InstallDir "guard-gui.exe"
 $DstScriptsDir = Join-Path $InstallDir "scripts"
 $DstUninstall = Join-Path $DstScriptsDir "uninstall.ps1"
 $KeyPath = Join-Path $DataDir "guard.key"
@@ -202,7 +204,7 @@ function Assert-Administrator {
 
 if (-not $DryRun) {
     Assert-Administrator
-    foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient, $SrcTray)) {
+    foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient, $SrcTray, $SrcGui)) {
         if (-not (Test-Path -LiteralPath $bin)) {
             throw "Missing built binary: `"$bin`". Build first with 'cargo build --release --workspace'."
         }
@@ -235,7 +237,7 @@ Invoke-Step `
 Invoke-Step `
     -Description "Copy binaries and uninstall script to install directory" `
     -DisplayCommands @(
-        "Copy-Item -Force `"$SrcService`", `"$SrcWatchdog`", `"$SrcClient`", `"$SrcTray`" -Destination `"$InstallDir`"",
+        "Copy-Item -Force `"$SrcService`", `"$SrcWatchdog`", `"$SrcClient`", `"$SrcTray`", `"$SrcGui`" -Destination `"$InstallDir`"",
         "Copy-Item -Force `"$SrcUninstall`" -Destination `"$DstUninstall`""
     ) `
     -Action {
@@ -243,6 +245,7 @@ Invoke-Step `
         Copy-Item -Force -LiteralPath $SrcWatchdog -Destination $DstWatchdog
         Copy-Item -Force -LiteralPath $SrcClient -Destination $DstClient
         Copy-Item -Force -LiteralPath $SrcTray -Destination $DstTray
+        Copy-Item -Force -LiteralPath $SrcGui -Destination $DstGui
         if (Test-Path -LiteralPath $SrcUninstall) {
             Copy-Item -Force -LiteralPath $SrcUninstall -Destination $DstUninstall
         }

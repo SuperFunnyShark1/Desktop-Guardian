@@ -31,6 +31,12 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
+fn rc_escape_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', r"\\")
+}
+
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -44,27 +50,30 @@ fn main() {
         .join("app_icon.ico")
         .canonicalize()
         .expect("assets/app_icon.ico must exist");
+    let app_manifest = manifest_dir
+        .join("app.manifest")
+        .canonicalize()
+        .expect("crates/tray/app.manifest must exist");
 
     println!("cargo:rerun-if-changed={}", ico_path.display());
+    println!("cargo:rerun-if-changed={}", app_manifest.display());
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=rc.exe not found; guard-tray.exe will build without embedded Explorer icon resource");
+        println!("cargo:warning=rc.exe not found; guard-tray.exe will build without embedded icon/manifest resources");
         return;
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let rc_file = out_dir.join("app_icon.rc");
-    let res_file = out_dir.join("app_icon.res");
+    let rc_file = out_dir.join("app_resources.rc");
+    let res_file = out_dir.join("app_resources.res");
 
-    // Strip Windows extended-length prefix (\\?\) which rc.exe does not accept.
-    let ico_str = ico_path
-        .display()
-        .to_string()
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&ico_path.display().to_string())
-        .replace('\\', r"\\");
-    let rc_contents = format!("1 ICON \"{ico_str}\"\n");
-    fs::write(&rc_file, rc_contents).expect("failed to write app_icon.rc");
+    // Resource ID 1 = icon; Resource ID 1 type 24 (RT_MANIFEST) = CREATEPROCESS_MANIFEST_RESOURCE_ID.
+    let rc_contents = format!(
+        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        rc_escape_path(&ico_path),
+        rc_escape_path(&app_manifest)
+    );
+    fs::write(&rc_file, rc_contents).expect("failed to write app_resources.rc");
 
     let status = Command::new(&rc_exe)
         .args(["/nologo", "/fo"])
@@ -77,5 +86,6 @@ fn main() {
         panic!("rc.exe failed with status {status}");
     }
 
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     println!("cargo:rustc-link-arg-bins={}", res_file.display());
 }
