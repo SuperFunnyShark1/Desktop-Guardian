@@ -6,6 +6,7 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 
 - **Low resource footprint:** Native Windows binaries (`guard-service.exe`, `guard-watchdog.exe`, `guard-client.exe`, `guard-tray.exe`, and `guard-gui.exe`) with no Electron, WebView2, Docker, or Conda runtime. `guard-gui.exe` runs on demand using `eframe`/`egui` with the lightweight `glow` backend and exits completely when closed.
 - **Browser-independent blocking:** Enforces a managed block section (`0.0.0.0` and `::`) in the Windows `hosts` file plus browser DNS-over-HTTPS (DoH) disable policies via `HKLM` for Chrome, Edge, Brave, Vivaldi, and Firefox (`Locked = 1`)—no removable browser extensions.
+- **Anti-Tor & bypass protection:** `LocalSystem` process enforcer polls every ~2 s (`CreateToolhelp32Snapshot`) to terminate `tor.exe`, `lyrebird.exe`, and path-qualified Tor Browser `firefox.exe` only (regular Mozilla Firefox is never touched) while protection is active; disables Brave's built-in Tor mode (`TorDisabled = 1`); includes a `tor` domain preset and opt-in `-BlockTorPorts` (TCP 9001/9030) firewall rules.
 - **Optional Safe DNS layer (`-EnableSafeDns`) & SafeSearch (`-EnableSafeSearch`):** Configures active non-virtual network adapters to use CleanBrowsing's filtering DNS so adult sites are blocked immediately without committing personal domain lists to Git. `status` and the Overview dashboard expose active DNS resolver checks (detecting filtering DNS vs DHCP drift). Opt-in `-EnableSafeSearch` adds Chromium SafeSearch / YouTube Restricted Mode registry policies.
 - **Bulk domain import & browser keyword watcher:** Stream-import plain domain lists or `hosts`-format files locally (`import-list` CLI or GUI `Import List...`, capped at `10,000` total domains by default). `guard-tray.exe` runs a Session 1 UI Automation foreground browser keyword watcher (no `WH_KEYBOARD_LL` global keyboard hook) that closes matching browser windows with a 2.5 s cooldown.
 - **Tamper resistance:** Dual Windows Services (`DesktopGuardianService` + `DesktopGuardianWatchdog`) running as `LocalSystem`, SCM auto-restart recovery (`sc failure`), HMAC-SHA256–signed config and stand-down state, atomic ACL-preserving `hosts` writes, and opt-in `-Harden` ACL/service-DACL lockdown.
@@ -113,6 +114,26 @@ Or click **Import List...** on the **Add Domain** page in `guard-gui.exe`. Keep 
 
 > **Performance note:** Very large Windows `hosts` files can slow down the `Dnscache` service. Desktop Guardian caps bulk imports at `10,000` total domains by default. For 100k+ blocklists, use `-EnableSafeDns` or a dedicated filtering DNS resolver (e.g., NextDNS or Control D) instead of stuffing the `hosts` file.
 
+### Anti-Tor & Bypass Protection
+
+Because Tor Browser routes traffic outside Windows DNS/`hosts`/SafeSearch, Desktop Guardian layers three defenses when enforcing:
+
+1. **`LocalSystem` process enforcer (`guard-service.exe`, ~2 s poll):** Terminates `tor.exe`, `lyrebird.exe`, and **path-qualified** Tor Browser `firefox.exe` (only when `QueryFullProcessImageNameW` confirms `\tor browser\`, `\torbrowser\`, or sibling `tor.exe` / `TorBrowser\Tor\tor.exe` — regular Mozilla Firefox is never killed, and failed path queries fail safe). Optional `--block-tor-installers` / `-BlockTorInstallers` also terminates `torbrowser-install*.exe` / `tor-browser-*.exe`. Every termination is logged to `guard-service.log`.
+2. **Brave Tor disabled policy:** Always enforced under `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\TorDisabled = 1` (`REG_DWORD`) alongside DoH disable policies.
+3. **Tor download preset & optional firewall rules:** Block the 8 core Tor Project domains immediately (no challenge) via:
+
+   ```powershell
+   & "C:\Program Files\Desktop Guardian\guard-client.exe" add-preset tor
+   ```
+
+   Or click **Add Tor Domains** in `guard-gui.exe`. Optionally pass `-BlockTorPorts` to `scripts/install.ps1` to create outbound TCP `9001` (ORPort) and `9030` (DirPort) Windows Firewall block rules (revert with `scripts/uninstall.ps1 -RemoveTorFirewallRules`).
+
+To safely test live process termination in `--console` mode without installing Tor:
+
+```powershell
+.\target\release\guard-service.exe --console --test-block-process dg_decoy_test.exe
+```
+
 ### Browser Keyword Watcher (Session 1, No Keyboard Hook)
 
 `guard-tray.exe` polls every ~500 ms **only** when the active foreground window belongs to a known browser executable (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `firefox.exe`, `opera.exe`). It reads the address bar via Windows UI Automation (`IUIAutomation`, falling back to `GetWindowTextW`)—it does **not** install a global keyboard hook (`WH_KEYBOARD_LL`), avoiding keylogger-like AV/anti-cheat heuristics.
@@ -127,6 +148,7 @@ When an HMAC-protected keyword matches (ASCII word-boundary, case-insensitive) w
   ```powershell
   & "C:\Program Files\Desktop Guardian\guard-client.exe" status
   & "C:\Program Files\Desktop Guardian\guard-client.exe" add "example.org"
+  & "C:\Program Files\Desktop Guardian\guard-client.exe" add-preset tor
   & "C:\Program Files\Desktop Guardian\guard-client.exe" import-list "C:\path\to\list.txt" --max-domains 10000
   & "C:\Program Files\Desktop Guardian\guard-client.exe" remove "example.org"
   & "C:\Program Files\Desktop Guardian\guard-client.exe" keywords
@@ -241,8 +263,11 @@ foreach ($p in @("HKLM:\SOFTWARE\Policies\Google\Chrome", "HKLM:\SOFTWARE\Polici
     Remove-ItemProperty -Path $p -Name "ForceGoogleSafeSearch" -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $p -Name "ForceYouTubeRestrict" -ErrorAction SilentlyContinue
 }
+Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave" -Name "TorDisabled" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Enabled" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Locked" -ErrorAction SilentlyContinue
+Remove-NetFirewallRule -Name "DesktopGuardian-BlockTor-9001" -ErrorAction SilentlyContinue
+Remove-NetFirewallRule -Name "DesktopGuardian-BlockTor-9030" -ErrorAction SilentlyContinue
 
 # 7. (Optional) Reset DNS adapters back to automatic (DHCP)
 Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and -not $_.Virtual } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses }

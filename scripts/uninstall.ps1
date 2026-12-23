@@ -20,8 +20,9 @@
          with /reset /T /C before removing LocalSystem-owned files)
       7. Clean up stand-down.json and .hardened marker
       8. Remove InstallDir (unless -KeepInstallDir is specified)
-      9. Optionally strip managed hosts block, remove DoH policies, reset DNS
-         adapters to automatic (-RemoveSafeDns), and delete DataDir (-RemoveData)
+      9. Optionally strip managed hosts block, remove DoH/SafeSearch/TorDisabled
+         policies, reset DNS adapters to automatic (-RemoveSafeDns), remove Tor
+         firewall rules (-RemoveTorFirewallRules), and delete DataDir (-RemoveData)
 #>
 [CmdletBinding()]
 param(
@@ -30,6 +31,7 @@ param(
     [switch]$RemoveManagedHosts,
     [switch]$RemoveDoHPolicies,
     [switch]$RemoveSafeDns,
+    [switch]$RemoveTorFirewallRules,
     [switch]$RemoveData,
     [switch]$KeepInstallDir,
     [switch]$SkipStandDownCheck,
@@ -153,7 +155,7 @@ function Assert-Administrator {
     }
 }
 
-Write-Host "Desktop Guardian Uninstaller (Phase 6)"
+Write-Host "Desktop Guardian Uninstaller (Phase 7)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
 Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"
@@ -161,6 +163,7 @@ Write-Host "  Hardened:     $IsHardened"
 Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
 Write-Host "  DoH policies: cleanup=$RemoveDoHPolicies"
 Write-Host "  Safe DNS:     reset=$RemoveSafeDns"
+Write-Host "  Tor firewall: cleanup=$RemoveTorFirewallRules"
 Write-Host ""
 
 $sdStatus = Test-UninstallStandDown
@@ -323,6 +326,7 @@ if ($RemoveDoHPolicies) {
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "ForceGoogleSafeSearch" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "TorDisabled" },
         @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "ForceGoogleSafeSearch" },
         @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Vivaldi"; Name = "DnsOverHttpsMode" },
@@ -332,8 +336,8 @@ if ($RemoveDoHPolicies) {
         @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Locked" }
     )
     Invoke-Step `
-        -Description "Remove managed browser DoH and SafeSearch policy values from HKLM" `
-        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi (DnsOverHttpsMode, ForceGoogleSafeSearch, ForceYouTubeRestrict) and Firefox (Enabled, Locked)") `
+        -Description "Remove managed browser DoH, Brave TorDisabled, and SafeSearch policy values from HKLM" `
+        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave (+TorDisabled), Vivaldi (DnsOverHttpsMode, ForceGoogleSafeSearch, ForceYouTubeRestrict) and Firefox (Enabled, Locked)") `
         -Action {
             foreach ($item in $PolicyTargets) {
                 if (Test-Path -LiteralPath $item.Path) {
@@ -357,6 +361,21 @@ if ($RemoveSafeDns) {
                 Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses
             }
             & ipconfig /flushdns | Out-Null
+        }
+}
+
+if ($RemoveTorFirewallRules) {
+    $TorRuleNames = @("DesktopGuardian-BlockTor-9001", "DesktopGuardian-BlockTor-9030")
+    Invoke-Step `
+        -Description "Remove Desktop Guardian Tor outbound firewall block rules" `
+        -DisplayCommands @(
+            "Remove-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9001' -ErrorAction SilentlyContinue",
+            "Remove-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9030' -ErrorAction SilentlyContinue"
+        ) `
+        -Action {
+            foreach ($name in $TorRuleNames) {
+                Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+            }
         }
 }
 

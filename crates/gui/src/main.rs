@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 use ipc_worker::{AddDomainsReport, BulkImportReport, IpcWorker, WorkerCmd, WorkerEvent};
 use shared::challenge::{ChallengePrompt, ProtectedAction};
+use shared::domain::{generate_tld_variants, COMMON_MIRROR_TLDS};
 use shared::ipc::{ServiceStatus, DEFAULT_PIPE_NAME};
 use shared::list_import::DEFAULT_MAX_DOMAINS;
 
@@ -54,6 +55,7 @@ struct GuardGuiApp {
 
     // Add Domain view
     add_input: String,
+    add_expand_variants: bool,
     add_busy: bool,
     last_add_report: Option<AddDomainsReport>,
     import_busy: bool,
@@ -145,6 +147,7 @@ impl GuardGuiApp {
             hero_texture,
             dark_titlebar_applied: false,
             add_input: String::new(),
+            add_expand_variants: false,
             add_busy: false,
             last_add_report: None,
             import_busy: false,
@@ -611,6 +614,33 @@ impl GuardGuiApp {
                 },
                 &st.dns_filtering_status,
             );
+            if !st.process_enforcer_status.is_empty() {
+                let proc_active = st.process_enforcer_status.starts_with("active");
+                let proc_paused = st.process_enforcer_status.starts_with("paused");
+                theme::stat_card(
+                    ui,
+                    card_w,
+                    "Process Guard",
+                    if proc_active {
+                        "Active"
+                    } else if proc_paused {
+                        "Paused"
+                    } else {
+                        "Dry-Run"
+                    },
+                    if proc_active {
+                        theme::STATUS_GREEN
+                    } else if proc_paused {
+                        theme::STATUS_AMBER
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    &format!(
+                        "{} killed ({}s poll)",
+                        st.process_terminations, st.process_interval_secs
+                    ),
+                );
+            }
         });
 
         ui.add_space(10.0);
@@ -632,6 +662,14 @@ impl GuardGuiApp {
                 ui.label(
                     RichText::new(format!("SafeSearch: {}", st.safesearch_status))
                         .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+            }
+            if let Some(last_killed) = &st.last_terminated_process {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Last blocked process: {last_killed}"))
+                        .color(theme::STATUS_AMBER)
                         .size(11.5),
                 );
             }
@@ -676,6 +714,51 @@ impl GuardGuiApp {
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Monospace),
             );
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.add_expand_variants,
+                format!(
+                    "Expand common TLD variants ({} mirrors per name, e.g. erome -> erome.com, erome.de, ...)",
+                    COMMON_MIRROR_TLDS.len()
+                ),
+            );
+            let mut preview_variants: Vec<String> = Vec::new();
+            let mut preview_errors: Vec<(String, String)> = Vec::new();
+            if self.add_expand_variants && !self.add_input.trim().is_empty() {
+                for entry in ipc_worker::parse_domain_entries(&self.add_input) {
+                    match generate_tld_variants(&entry) {
+                        Ok(vs) => {
+                            for v in vs {
+                                if !preview_variants.contains(&v) {
+                                    preview_variants.push(v);
+                                }
+                            }
+                        }
+                        Err(e) => preview_errors.push((entry, e.to_string())),
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Preview ({} domains):", preview_variants.len()))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for v in preview_variants.iter().take(28) {
+                        theme::chip(ui, v, theme::ACCENT_LIGHT);
+                    }
+                    if preview_variants.len() > 28 {
+                        theme::chip(
+                            ui,
+                            &format!("+{} more", preview_variants.len() - 28),
+                            theme::TEXT_MUTED,
+                        );
+                    }
+                    for (raw, err) in &preview_errors {
+                        theme::chip(ui, &format!("{raw}: {err}"), theme::STATUS_AMBER);
+                    }
+                });
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let can_submit = !self.add_busy && !self.import_busy && !self.add_input.trim().is_empty();
@@ -683,6 +766,8 @@ impl GuardGuiApp {
                     ui,
                     if self.add_busy {
                         "Blocking..."
+                    } else if self.add_expand_variants {
+                        "Block Variants"
                     } else {
                         "Block Domains"
                     },
@@ -695,9 +780,18 @@ impl GuardGuiApp {
                         .as_ref()
                         .map(|s| s.blocked_domains.clone())
                         .unwrap_or_default();
+                    let raw_payload = if self.add_expand_variants {
+                        let mut parts = preview_variants.clone();
+                        for (raw, _) in &preview_errors {
+                            parts.push(raw.clone());
+                        }
+                        parts.join("\n")
+                    } else {
+                        self.add_input.clone()
+                    };
                     self.add_busy = true;
                     self.worker.send(WorkerCmd::AddDomains {
-                        raw: self.add_input.clone(),
+                        raw: raw_payload,
                         existing,
                     });
                 }
@@ -730,6 +824,21 @@ impl GuardGuiApp {
                             max_domains: DEFAULT_MAX_DOMAINS,
                         });
                     }
+                }
+
+                if ui
+                    .add_enabled(
+                        !self.import_busy && !self.add_busy,
+                        egui::Button::new("Add Tor Domains").min_size(Vec2::new(130.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.import_busy = true;
+                    self.import_progress = None;
+                    self.last_import_report = None;
+                    self.worker.send(WorkerCmd::AddPreset {
+                        name: "tor".to_string(),
+                    });
                 }
             });
             if let Some((sent, total)) = self.import_progress {

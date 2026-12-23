@@ -18,6 +18,8 @@ pub struct BlocklistConfig {
     pub blocked_domains: Vec<String>,
     #[serde(default)]
     pub blocked_keywords: Vec<String>,
+    #[serde(default)]
+    pub blocked_processes: Vec<String>,
     pub paused_until: Option<u64>,
     pub updated_at: u64,
 }
@@ -28,6 +30,7 @@ impl Default for BlocklistConfig {
             schema_version: SCHEMA_VERSION,
             blocked_domains: Vec::new(),
             blocked_keywords: Vec::new(),
+            blocked_processes: Vec::new(),
             paused_until: None,
             updated_at: unix_now_secs(),
         }

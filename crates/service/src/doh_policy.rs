@@ -29,6 +29,7 @@ pub struct DohPolicySpec {
 /// - Chrome:  `HKLM\SOFTWARE\Policies\Google\Chrome\DnsOverHttpsMode = "off"`
 /// - Edge:    `HKLM\SOFTWARE\Policies\Microsoft\Edge\DnsOverHttpsMode = "off"`
 /// - Brave:   `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\DnsOverHttpsMode = "off"`
+///            `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\TorDisabled = 1`
 /// - Vivaldi: `HKLM\SOFTWARE\Policies\Vivaldi\DnsOverHttpsMode = "off"`
 /// - Firefox: `HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS\Enabled = 0`
 ///            `HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS\Locked = 1`
@@ -52,6 +53,12 @@ pub const DOH_POLICIES: &[DohPolicySpec] = &[
         expected: PolicyValue::String("off"),
     },
     DohPolicySpec {
+        browser: "Brave",
+        subkey: r"SOFTWARE\Policies\BraveSoftware\Brave",
+        value_name: "TorDisabled",
+        expected: PolicyValue::Dword(1),
+    },
+    DohPolicySpec {
         browser: "Vivaldi",
         subkey: r"SOFTWARE\Policies\Vivaldi",
         value_name: "DnsOverHttpsMode",
@@ -71,37 +78,56 @@ pub const DOH_POLICIES: &[DohPolicySpec] = &[
     },
 ];
 
+const CHROMIUM_POLICY_BROWSERS: &[(&str, &str)] = &[
+    ("Chrome", r"SOFTWARE\Policies\Google\Chrome"),
+    ("Edge", r"SOFTWARE\Policies\Microsoft\Edge"),
+    ("Brave", r"SOFTWARE\Policies\BraveSoftware\Brave"),
+    ("Vivaldi", r"SOFTWARE\Policies\Vivaldi"),
+];
+
 /// Verified Chromium Group Policy registry keys for opt-in SafeSearch and
-/// YouTube Restricted Mode enforcement.
+/// strictly opt-in YouTube Restricted Mode (`Some(1)` Moderate / `Some(2)` Strict;
+/// `None` omits `ForceYouTubeRestrict` completely).
 ///
 /// Explicit honesty note: Mozilla Firefox does NOT provide native
 /// `ForceGoogleSafeSearch` or `ForceYouTubeRestrict` enterprise policy keys;
 /// Firefox SafeSearch relies on DNS-level filtering (`-EnableSafeDns`) paired
 /// with Firefox's locked DoH-disable policy above.
-pub fn build_safesearch_policies(youtube_restrict_level: u32) -> Vec<DohPolicySpec> {
-    let yt = if youtube_restrict_level == 1 { 1 } else { 2 };
-    let browsers = [
-        ("Chrome", r"SOFTWARE\Policies\Google\Chrome"),
-        ("Edge", r"SOFTWARE\Policies\Microsoft\Edge"),
-        ("Brave", r"SOFTWARE\Policies\BraveSoftware\Brave"),
-        ("Vivaldi", r"SOFTWARE\Policies\Vivaldi"),
-    ];
-    let mut specs = Vec::with_capacity(browsers.len() * 2);
-    for (browser, subkey) in browsers {
+pub fn build_safesearch_policies(youtube_restrict_level: Option<u32>) -> Vec<DohPolicySpec> {
+    let mut specs = Vec::with_capacity(CHROMIUM_POLICY_BROWSERS.len() * 2);
+    for &(browser, subkey) in CHROMIUM_POLICY_BROWSERS {
         specs.push(DohPolicySpec {
             browser,
             subkey,
             value_name: "ForceGoogleSafeSearch",
             expected: PolicyValue::Dword(1),
         });
-        specs.push(DohPolicySpec {
-            browser,
-            subkey,
-            value_name: "ForceYouTubeRestrict",
-            expected: PolicyValue::Dword(yt),
-        });
+        if let Some(level) = youtube_restrict_level {
+            let yt = if level == 1 { 1 } else { 2 };
+            specs.push(DohPolicySpec {
+                browser,
+                subkey,
+                value_name: "ForceYouTubeRestrict",
+                expected: PolicyValue::Dword(yt),
+            });
+        }
     }
     specs
+}
+
+fn cleanup_youtube_restrict_with_backend(
+    backend: &mut dyn RegistryBackend,
+    hive: RegistryHive,
+    key_prefix: &str,
+) -> usize {
+    let mut removed = 0usize;
+    for &(_browser, subkey) in CHROMIUM_POLICY_BROWSERS {
+        let path = DohPolicyManager::full_subkey(key_prefix, subkey);
+        if let Ok(true) = backend.delete_value(hive, &path, "ForceYouTubeRestrict") {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +201,7 @@ impl DohSyncReport {
 pub struct DohPolicyManager {
     mode: DohMode,
     enforce_safesearch: bool,
-    youtube_restrict_level: u32,
+    youtube_restrict_level: Option<u32>,
     last_status: String,
     last_safesearch_status: String,
 }
@@ -185,7 +211,7 @@ impl DohPolicyManager {
         Self {
             mode: DohMode::DryRun,
             enforce_safesearch: false,
-            youtube_restrict_level: 2,
+            youtube_restrict_level: None,
             last_status: format!(
                 "dry-run ({} browser DoH policy value(s) configured, not written)",
                 DOH_POLICIES.len()
@@ -201,7 +227,7 @@ impl DohPolicyManager {
                 key_prefix: String::new(),
             },
             enforce_safesearch: false,
-            youtube_restrict_level: 2,
+            youtube_restrict_level: None,
             last_status: "pending initial sync".to_string(),
             last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
         }
@@ -215,20 +241,23 @@ impl DohPolicyManager {
                 key_prefix: key_prefix.into(),
             },
             enforce_safesearch: false,
-            youtube_restrict_level: 2,
+            youtube_restrict_level: None,
             last_status: "pending initial sync".to_string(),
             last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
         }
     }
 
-    pub fn with_safesearch(mut self, enabled: bool, youtube_restrict_level: u32) -> Self {
+    pub fn with_safesearch(mut self, enabled: bool, youtube_restrict_level: Option<u32>) -> Self {
         self.enforce_safesearch = enabled;
-        self.youtube_restrict_level = if youtube_restrict_level == 1 { 1 } else { 2 };
+        self.youtube_restrict_level = youtube_restrict_level.map(|lvl| if lvl == 1 { 1 } else { 2 });
         if enabled {
+            let yt_label = match self.youtube_restrict_level {
+                Some(lvl) => lvl.to_string(),
+                None => "off".to_string(),
+            };
             self.last_safesearch_status = match self.mode {
                 DohMode::DryRun => format!(
-                    "dry-run (Chromium ForceGoogleSafeSearch=1, ForceYouTubeRestrict={}; Firefox uses SafeDNS)",
-                    self.youtube_restrict_level
+                    "dry-run (Chromium ForceGoogleSafeSearch=1, YT={yt_label}; Firefox uses SafeDNS)"
                 ),
                 DohMode::Live { .. } => "pending initial sync".to_string(),
             };
@@ -292,6 +321,7 @@ impl DohPolicyManager {
 
         if self.enforce_safesearch {
             let ss_specs = build_safesearch_policies(self.youtube_restrict_level);
+            let mut yt_removed = 0usize;
             let ss_report = match &self.mode {
                 DohMode::DryRun => DohSyncReport {
                     dry_run: true,
@@ -313,14 +343,26 @@ impl DohPolicyManager {
                         }
                     } else {
                         let mut backend = WinRegBackend;
+                        if self.youtube_restrict_level.is_none() {
+                            yt_removed =
+                                cleanup_youtube_restrict_with_backend(&mut backend, *hive, key_prefix);
+                        }
                         enforce_specs_with_backend(&mut backend, *hive, key_prefix, &ss_specs)
                     }
                 }
             };
+            let yt_label = match self.youtube_restrict_level {
+                Some(lvl) => lvl.to_string(),
+                None => "off".to_string(),
+            };
+            let cleanup_note = if yt_removed > 0 {
+                format!(", removed {yt_removed} ForceYouTubeRestrict")
+            } else {
+                String::new()
+            };
             self.last_safesearch_status = format!(
-                "{} (Chromium only; YT={})",
+                "{} (Chromium only; YT={yt_label}{cleanup_note})",
                 ss_report.summary(),
-                self.youtube_restrict_level
             );
         }
 
@@ -727,7 +769,7 @@ mod tests {
         let mut mgr = DohPolicyManager::dry_run();
         let report = mgr.check_and_enforce(false);
         assert!(report.dry_run);
-        assert_eq!(report.checked, 6);
+        assert_eq!(report.checked, 7);
         assert!(report.updated.is_empty());
         assert!(report.errors.is_empty());
     }
@@ -791,10 +833,10 @@ mod tests {
             data: HashMap::new(),
         };
 
-        // First enforce writes all 6 values across Chrome, Edge, Brave, Vivaldi, Firefox
+        // First enforce writes all 7 values across Chrome, Edge, Brave (+TorDisabled), Vivaldi, Firefox
         let r1 = enforce_with_backend(&mut backend, RegistryHive::LocalMachine, "");
         assert!(r1.errors.is_empty());
-        assert_eq!(r1.updated.len(), 6);
+        assert_eq!(r1.updated.len(), 7);
         assert_eq!(r1.unchanged, 0);
 
         // Verify exact verified HKLM policy paths and values
@@ -811,6 +853,10 @@ mod tests {
             Some(&ReadValue::String("off".into()))
         );
         assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\BraveSoftware\Brave".into(), "TorDisabled".into())),
+            Some(&ReadValue::Dword(1))
+        );
+        assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "DnsOverHttpsMode".into())),
             Some(&ReadValue::String("off".into()))
         );
@@ -825,21 +871,26 @@ mod tests {
 
         // Second pass is idempotent
         let r2 = enforce_with_backend(&mut backend, RegistryHive::LocalMachine, "");
-        assert_eq!(r2.unchanged, 6);
+        assert_eq!(r2.unchanged, 7);
         assert!(r2.updated.is_empty());
 
-        // Tamper Chrome & Firefox Locked -> detected and restored
+        // Tamper Chrome, Brave TorDisabled & Firefox Locked -> detected and restored
         backend.data.insert(
             (r"SOFTWARE\Policies\Google\Chrome".into(), "DnsOverHttpsMode".into()),
             ReadValue::String("secure".into()),
+        );
+        backend.data.insert(
+            (r"SOFTWARE\Policies\BraveSoftware\Brave".into(), "TorDisabled".into()),
+            ReadValue::Dword(0),
         );
         backend.data.insert(
             (r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS".into(), "Locked".into()),
             ReadValue::Dword(0),
         );
         let r3 = enforce_with_backend(&mut backend, RegistryHive::LocalMachine, "");
-        assert_eq!(r3.updated.len(), 2);
+        assert_eq!(r3.updated.len(), 3);
         assert!(r3.updated.contains(&"Chrome:DnsOverHttpsMode".to_string()));
+        assert!(r3.updated.contains(&"Brave:TorDisabled".to_string()));
         assert!(r3.updated.contains(&"Firefox:Locked".to_string()));
         assert_eq!(r3.unchanged, 4);
     }
@@ -872,17 +923,36 @@ mod tests {
             }
         }
 
+        // SafeSearch only (default YT = None) -> 4 values, zero ForceYouTubeRestrict, zero Firefox
         let mut backend = MockReg { data: HashMap::new() };
-        let specs = build_safesearch_policies(2);
-        let r = enforce_specs_with_backend(&mut backend, RegistryHive::LocalMachine, "", &specs);
-        assert_eq!(r.updated.len(), 8); // 4 Chromium browsers * 2 values each
+        backend.data.insert(
+            (r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into()),
+            ReadValue::Dword(2),
+        );
+        let removed = cleanup_youtube_restrict_with_backend(&mut backend, RegistryHive::LocalMachine, "");
+        assert_eq!(removed, 1);
+        assert!(!backend
+            .data
+            .contains_key(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into())));
+
+        let ss_only = build_safesearch_policies(None);
+        let r_ss = enforce_specs_with_backend(&mut backend, RegistryHive::LocalMachine, "", &ss_only);
+        assert_eq!(r_ss.updated.len(), 4);
         assert!(backend.data.keys().all(|(k, _)| !k.contains("Mozilla")));
+        assert!(backend.data.keys().all(|(_, n)| n != "ForceYouTubeRestrict"));
+
+        // Opt-in YT = Some(2) -> 8 values (4 Chromium * 2)
+        let mut backend2 = MockReg { data: HashMap::new() };
+        let specs = build_safesearch_policies(Some(2));
+        let r = enforce_specs_with_backend(&mut backend2, RegistryHive::LocalMachine, "", &specs);
+        assert_eq!(r.updated.len(), 8);
+        assert!(backend2.data.keys().all(|(k, _)| !k.contains("Mozilla")));
         assert_eq!(
-            backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceGoogleSafeSearch".into())),
+            backend2.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceGoogleSafeSearch".into())),
             Some(&ReadValue::Dword(1))
         );
         assert_eq!(
-            backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into())),
+            backend2.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into())),
             Some(&ReadValue::Dword(2))
         );
     }
@@ -906,17 +976,17 @@ mod tests {
 
         let mut mgr = DohPolicyManager::live_with_prefix(RegistryHive::CurrentUser, &prefix);
 
-        // Initial apply writes all 6 values (Chrome, Edge, Brave, Vivaldi, Firefox Enabled+Locked)
+        // Initial apply writes all 7 values (Chrome, Edge, Brave+TorDisabled, Vivaldi, Firefox Enabled+Locked)
         let r1 = mgr.check_and_enforce(false);
         assert!(r1.errors.is_empty(), "unexpected errors: {:?}", r1.errors);
-        assert_eq!(r1.updated.len(), 6);
+        assert_eq!(r1.updated.len(), 7);
         assert_eq!(r1.unchanged, 0);
 
         // Second apply is idempotent
         let r2 = mgr.check_and_enforce(false);
         assert!(r2.errors.is_empty());
         assert!(r2.updated.is_empty());
-        assert_eq!(r2.unchanged, 6);
+        assert_eq!(r2.unchanged, 7);
 
         // Tamper Chrome DnsOverHttpsMode and Firefox Locked
         let chrome_path = DohPolicyManager::full_subkey(&prefix, r"SOFTWARE\Policies\Google\Chrome");
@@ -948,7 +1018,7 @@ mod tests {
         assert_eq!(r3.updated.len(), 2);
         assert!(r3.updated.contains(&"Chrome:DnsOverHttpsMode".to_string()));
         assert!(r3.updated.contains(&"Firefox:Locked".to_string()));
-        assert_eq!(r3.unchanged, 4);
+        assert_eq!(r3.unchanged, 5);
 
         // Confirm final registry values directly
         assert_eq!(
@@ -964,7 +1034,7 @@ mod tests {
             Some(ReadValue::Dword(1))
         );
 
-        // Clean removal helper removes all 6 values
-        assert_eq!(mgr.remove_policies().unwrap(), 6);
+        // Clean removal helper removes all 7 values
+        assert_eq!(mgr.remove_policies().unwrap(), 7);
     }
 }

@@ -93,6 +93,14 @@ pub struct ServiceStatus {
     #[serde(default)]
     pub steam_policy_status: String,
     #[serde(default)]
+    pub process_enforcer_status: String,
+    #[serde(default)]
+    pub process_terminations: u64,
+    #[serde(default)]
+    pub process_interval_secs: u64,
+    #[serde(default)]
+    pub last_terminated_process: Option<String>,
+    #[serde(default)]
     pub last_integrity_check: Option<u64>,
     #[serde(default)]
     pub check_interval_secs: u64,

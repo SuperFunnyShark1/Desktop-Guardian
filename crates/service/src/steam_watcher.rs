@@ -140,54 +140,14 @@ impl SteamWatcher {
 }
 
 /// Enumerates running processes on Windows and returns PIDs matching `steam.exe`
-/// (case-insensitive).
-#[cfg(windows)]
+/// (case-insensitive), reusing the shared ToolHelp enumerator.
 pub fn find_steam_pids() -> io::Result<Vec<u32>> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-
-    struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    let _guard = HandleGuard(snapshot);
-
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-    let mut pids = Vec::new();
-    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
-    while ok != 0 {
-        let len = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if name.eq_ignore_ascii_case("steam.exe") {
-            pids.push(entry.th32ProcessID);
-        }
-        ok = unsafe { Process32NextW(snapshot, &mut entry) };
-    }
-
-    Ok(pids)
-}
-
-#[cfg(not(windows))]
-pub fn find_steam_pids() -> io::Result<Vec<u32>> {
-    Ok(Vec::new())
+    let procs = crate::process_enforcer::enumerate_processes()?;
+    Ok(procs
+        .into_iter()
+        .filter(|p| p.exe_name.eq_ignore_ascii_case("steam.exe"))
+        .map(|p| p.pid)
+        .collect())
 }
 
 #[cfg(test)]

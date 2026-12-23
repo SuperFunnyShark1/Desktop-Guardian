@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use shared::challenge::ProtectedAction;
+use shared::domain::{generate_tld_variants, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
@@ -11,6 +12,11 @@ use shared::pipe::send_request;
 enum Command {
     Status,
     Add(String),
+    AddPreset(String),
+    AddVariants {
+        base: String,
+        yes: bool,
+    },
     Remove(String),
     ImportList {
         path: PathBuf,
@@ -26,11 +32,13 @@ enum Command {
 fn parse_args() -> Result<(String, Command), String> {
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut max_domains = DEFAULT_MAX_DOMAINS;
+    let mut assume_yes = false;
     let mut positional = Vec::new();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--yes" | "-y" => assume_yes = true,
             "--pipe" => {
                 let val = args
                     .next()
@@ -64,6 +72,21 @@ fn parse_args() -> Result<(String, Command), String> {
                 return Err("usage: guard-client add <domain>".to_string());
             }
             Command::Add(positional[1].clone())
+        }
+        "add-preset" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client add-preset <tor>".to_string());
+            }
+            Command::AddPreset(positional[1].clone())
+        }
+        "add-variants" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client add-variants <base-name> [--yes]".to_string());
+            }
+            Command::AddVariants {
+                base: positional[1].clone(),
+                yes: assume_yes,
+            }
         }
         "remove" => {
             if positional.len() != 2 {
@@ -114,6 +137,8 @@ fn print_usage() {
     println!("Usage:");
     println!("  guard-client [--pipe <name>] status");
     println!("  guard-client [--pipe <name>] add <domain>");
+    println!("  guard-client [--pipe <name>] add-preset tor");
+    println!("  guard-client [--pipe <name>] add-variants <base-name> [--yes]");
     println!("  guard-client [--pipe <name>] remove <domain>");
     println!("  guard-client [--pipe <name>] import-list <path> [--max-domains <n>]");
     println!("  guard-client [--pipe <name>] keywords");
@@ -230,6 +255,17 @@ fn main() {
                     println!("Steam watcher:     not running");
                 }
                 println!("Steam hook:        {}", st.steam_policy_status);
+                if !st.process_enforcer_status.is_empty() {
+                    println!(
+                        "Process guard:     {} (interval={}s, terminations={})",
+                        st.process_enforcer_status,
+                        st.process_interval_secs,
+                        st.process_terminations
+                    );
+                }
+                if let Some(last) = &st.last_terminated_process {
+                    println!("Last terminated:   {last}");
+                }
                 if let Some(ts) = st.last_integrity_check {
                     println!(
                         "Integrity check:   last={} (interval={}s)",
@@ -249,6 +285,92 @@ fn main() {
                     total_blocked,
                 } => {
                     println!("Added '{domain}'. Total blocked domains: {total_blocked}");
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::AddPreset(name) => {
+            let Some(domains) = preset_domains(&name) else {
+                eprintln!("Error: unknown preset '{name}'. Available presets: tor");
+                std::process::exit(2);
+            };
+            let list: Vec<String> = domains.iter().map(|s| (*s).to_string()).collect();
+            call_pipe(
+                &pipe_name,
+                Request::ImportDomains {
+                    domains: list,
+                    max_domains: None,
+                },
+            )
+            .map(|resp| match resp {
+                Response::DomainsImported {
+                    added,
+                    duplicates,
+                    total_blocked,
+                    warning,
+                    ..
+                } => {
+                    println!(
+                        "Preset '{name}' applied: added={added}, already_blocked={duplicates}, total_blocked={total_blocked}"
+                    );
+                    if let Some(w) = warning {
+                        println!("Warning: {w}");
+                    }
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::AddVariants { base, yes } => {
+            let variants = match generate_tld_variants(&base) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            println!("Preview TLD variants for '{base}' ({}):", variants.len());
+            for v in &variants {
+                println!("  - {v}");
+            }
+            if !yes {
+                print!("Add these {} domains? [y/N]: ", variants.len());
+                let _ = io::stdout().flush();
+                let mut answer = String::new();
+                if io::stdin().lock().read_line(&mut answer).is_err() {
+                    eprintln!("Error: failed to read confirmation.");
+                    std::process::exit(1);
+                }
+                let a = answer.trim().to_ascii_lowercase();
+                if a != "y" && a != "yes" {
+                    println!("Cancelled.");
+                    return;
+                }
+            }
+            call_pipe(
+                &pipe_name,
+                Request::ImportDomains {
+                    domains: variants,
+                    max_domains: None,
+                },
+            )
+            .map(|resp| match resp {
+                Response::DomainsImported {
+                    added,
+                    duplicates,
+                    total_blocked,
+                    warning,
+                    ..
+                } => {
+                    println!(
+                        "Variants applied: added={added}, already_blocked={duplicates}, total_blocked={total_blocked}"
+                    );
+                    if let Some(w) = warning {
+                        println!("Warning: {w}");
+                    }
                     Ok(())
                 }
                 Response::Error { code, message } => Err(format!("[{code}] {message}")),

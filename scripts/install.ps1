@@ -22,12 +22,22 @@
                           185.228.168.168, 185.228.169.168
                           2a0d:2a00:1::, 2a0d:2a00:2::
 
-    Opt-in -EnableSafeSearch adds Chromium-only HKLM SafeSearch / YouTube
-    Restricted Mode policies (Chrome, Edge, Brave, Vivaldi):
+    Opt-in -EnableSafeSearch adds Chromium-only HKLM SafeSearch policy
+    (Chrome, Edge, Brave, Vivaldi):
       - ForceGoogleSafeSearch = 1 (REG_DWORD)
-      - ForceYouTubeRestrict  = 2 (Strict, default) or 1 (Moderate)
-    Firefox has no native ForceGoogleSafeSearch/ForceYouTubeRestrict registry
-    policy and relies on SafeDNS + locked DoH disable.
+    YouTube Restricted Mode (ForceYouTubeRestrict) is strictly OFF by default;
+    pass -EnableYouTubeRestrict (with optional -YouTubeRestrict 1|2, default 2)
+    only if you explicitly want to restrict YouTube. Firefox has no native
+    ForceGoogleSafeSearch/ForceYouTubeRestrict registry policy and relies on
+    SafeDNS + locked DoH disable.
+
+    Opt-in -BlockTorPorts creates outbound Windows Firewall block rules for
+    TCP ports 9001 (ORPort) and 9030 (DirPort):
+      - DesktopGuardian-BlockTor-9001
+      - DesktopGuardian-BlockTor-9030
+
+    Opt-in -BlockTorInstallers passes --block-tor-installers so the service
+    also terminates torbrowser-install*.exe / tor-browser-*.exe installers.
 
     Opt-in -Harden applies:
       - Restrictive icacls ACLs on InstallDir and DataDir (using locale-
@@ -52,8 +62,11 @@ param(
     [ValidateSet("Adult", "Family")]
     [string]$SafeDnsProfile = "Adult",
     [switch]$EnableSafeSearch,
-    [ValidateSet(1, 2)]
-    [int]$YouTubeRestrict = 2,
+    [switch]$EnableYouTubeRestrict,
+    [ValidateSet(0, 1, 2)]
+    [int]$YouTubeRestrict = 0,
+    [switch]$BlockTorPorts,
+    [switch]$BlockTorInstallers,
     [switch]$Harden,
     [switch]$DryRun
 )
@@ -152,8 +165,18 @@ $ServiceArgs = "--service --data-dir `"$DataDir`" --check-interval $CheckInterva
 if ($Enforce) {
     $ServiceArgs = "$ServiceArgs --enforce"
 }
+$EffectiveYouTubeRestrict = 0
+if ($EnableYouTubeRestrict) {
+    $EffectiveYouTubeRestrict = if ($YouTubeRestrict -gt 0) { $YouTubeRestrict } else { 2 }
+} elseif ($YouTubeRestrict -gt 0) {
+    $EffectiveYouTubeRestrict = $YouTubeRestrict
+}
+
 if ($EnableSafeSearch) {
-    $ServiceArgs = "$ServiceArgs --enforce-safesearch --youtube-restrict $YouTubeRestrict"
+    $ServiceArgs = "$ServiceArgs --enforce-safesearch --youtube-restrict $EffectiveYouTubeRestrict"
+}
+if ($BlockTorInstallers) {
+    $ServiceArgs = "$ServiceArgs --block-tor-installers"
 }
 $ServiceBinPath = "`"$DstService`" $ServiceArgs"
 
@@ -224,14 +247,16 @@ if (-not $DryRun) {
     }
 }
 
-Write-Host "Desktop Guardian Installer (Phase 6)"
+Write-Host "Desktop Guardian Installer (Phase 7)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Source dir:   `"$SourceDir`" [$SourceKind]"
 Write-Host "  Install dir:  `"$InstallDir`""
 Write-Host "  Data dir:     `"$DataDir`""
 Write-Host "  Enforce mode: $Enforce"
 Write-Host "  Safe DNS:     $(if ($EnableSafeDns) { "ENABLED ($SafeDnsProfile - $($SafeDnsServers[$SafeDnsProfile].Label))" } else { 'DISABLED (pass -EnableSafeDns to enable)' })"
-Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceGoogleSafeSearch=1, ForceYouTubeRestrict=$YouTubeRestrict)" } else { 'DISABLED (pass -EnableSafeSearch to enable)' })"
+Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceGoogleSafeSearch=1, YT=$(if ($EffectiveYouTubeRestrict -eq 0) { 'OFF' } else { $EffectiveYouTubeRestrict }))" } else { 'DISABLED (pass -EnableSafeSearch to enable)' })"
+Write-Host "  Tor ports:    $(if ($BlockTorPorts) { 'ENABLED (outbound TCP 9001, 9030 blocked)' } else { 'DISABLED (pass -BlockTorPorts to enable)' })"
+Write-Host "  Tor install:  $(if ($BlockTorInstallers) { 'ENABLED (--block-tor-installers)' } else { 'DISABLED (pass -BlockTorInstallers to enable)' })"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
 
@@ -365,6 +390,46 @@ if ($EnableSafeDns) {
                 Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses $allDns
             }
             & ipconfig /flushdns | Out-Null
+        }
+}
+
+if ($EnableSafeSearch -and $EffectiveYouTubeRestrict -eq 0) {
+    $YtPaths = @(
+        "HKLM:\SOFTWARE\Policies\Google\Chrome",
+        "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
+        "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave",
+        "HKLM:\SOFTWARE\Policies\Vivaldi"
+    )
+    Invoke-Step `
+        -Description "Remove leftover ForceYouTubeRestrict values from Chromium policies (YouTube Restricted Mode is OFF)" `
+        -DisplayCommands @("Remove-ItemProperty -Name 'ForceYouTubeRestrict' for Chrome, Edge, Brave, Vivaldi") `
+        -Action {
+            foreach ($p in $YtPaths) {
+                if (Test-Path -LiteralPath $p) {
+                    Remove-ItemProperty -LiteralPath $p -Name "ForceYouTubeRestrict" -ErrorAction SilentlyContinue
+                }
+            }
+        }
+}
+
+if ($BlockTorPorts) {
+    $TorRules = @(
+        @{ Name = "DesktopGuardian-BlockTor-9001"; Port = 9001; Display = "Desktop Guardian Block Tor ORPort (TCP 9001)" },
+        @{ Name = "DesktopGuardian-BlockTor-9030"; Port = 9030; Display = "Desktop Guardian Block Tor DirPort (TCP 9030)" }
+    )
+    Invoke-Step `
+        -Description "Create outbound Windows Firewall block rules for Tor ports (TCP 9001, 9030)" `
+        -DisplayCommands @(
+            "Remove-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9001' -ErrorAction SilentlyContinue",
+            "New-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9001' -DisplayName 'Desktop Guardian Block Tor ORPort (TCP 9001)' -Direction Outbound -Protocol TCP -RemotePort 9001 -Action Block -Profile Any",
+            "Remove-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9030' -ErrorAction SilentlyContinue",
+            "New-NetFirewallRule -Name 'DesktopGuardian-BlockTor-9030' -DisplayName 'Desktop Guardian Block Tor DirPort (TCP 9030)' -Direction Outbound -Protocol TCP -RemotePort 9030 -Action Block -Profile Any"
+        ) `
+        -Action {
+            foreach ($rule in $TorRules) {
+                Remove-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue
+                New-NetFirewallRule -Name $rule.Name -DisplayName $rule.Display -Direction Outbound -Protocol TCP -RemotePort $rule.Port -Action Block -Profile Any | Out-Null
+            }
         }
 }
 

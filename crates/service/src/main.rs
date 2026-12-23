@@ -1,6 +1,7 @@
 mod dns_check;
 mod doh_policy;
 mod hosts_manager;
+mod process_enforcer;
 mod steam_watcher;
 
 use std::fs::{self, OpenOptions};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use dns_check::{detect_active_dns, DnsStatus};
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
+use process_enforcer::{validate_block_exe_name, ProcessEnforcer};
 use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
 use shared::domain::normalize_domain;
 use shared::hmac_util::{generate_nonce_hex, load_or_create_key, SignedEnvelope};
@@ -32,6 +34,7 @@ const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
 const MAX_PAUSE_MINUTES: u32 = 24 * 60;
 const DEFAULT_CHECK_INTERVAL_SECS: u64 = 30;
 const DEFAULT_STEAM_INTERVAL_SECS: u64 = 10;
+const DEFAULT_PROCESS_INTERVAL_SECS: u64 = 2;
 const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MB simple rotation
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -92,12 +95,15 @@ struct ServiceConfig {
     data_dir: PathBuf,
     enforce: bool,
     enforce_safesearch: bool,
-    youtube_restrict_level: u32,
+    youtube_restrict_level: Option<u32>,
     hosts_file: Option<PathBuf>,
     doh_hkcu_prefix: Option<String>,
     flush_dns: bool,
     check_interval_secs: u64,
     steam_interval_secs: u64,
+    process_interval_secs: u64,
+    block_tor_installers: bool,
+    test_block_process: Option<String>,
 }
 
 fn parse_args() -> Result<ServiceConfig, String> {
@@ -107,12 +113,15 @@ fn parse_args() -> Result<ServiceConfig, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut enforce = false;
     let mut enforce_safesearch = false;
-    let mut youtube_restrict_level = 2u32;
+    let mut youtube_restrict_level: Option<u32> = None;
     let mut hosts_file: Option<PathBuf> = None;
     let mut doh_hkcu_prefix: Option<String> = None;
     let mut flush_dns = true;
     let mut check_interval_secs = DEFAULT_CHECK_INTERVAL_SECS;
     let mut steam_interval_secs = DEFAULT_STEAM_INTERVAL_SECS;
+    let mut process_interval_secs = DEFAULT_PROCESS_INTERVAL_SECS;
+    let mut block_tor_installers = false;
+    let mut test_block_process: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -124,14 +133,16 @@ fn parse_args() -> Result<ServiceConfig, String> {
             "--youtube-restrict" => {
                 let val = args
                     .next()
-                    .ok_or_else(|| "--youtube-restrict requires 1 (Moderate) or 2 (Strict)".to_string())?;
+                    .ok_or_else(|| "--youtube-restrict requires 0 (Off), 1 (Moderate), or 2 (Strict)".to_string())?;
                 let lvl: u32 = val
                     .parse()
-                    .map_err(|_| "--youtube-restrict must be 1 or 2".to_string())?;
-                if lvl != 1 && lvl != 2 {
-                    return Err("--youtube-restrict must be 1 (Moderate) or 2 (Strict)".to_string());
-                }
-                youtube_restrict_level = lvl;
+                    .map_err(|_| "--youtube-restrict must be 0, 1, or 2".to_string())?;
+                youtube_restrict_level = match lvl {
+                    0 => None,
+                    1 => Some(1),
+                    2 => Some(2),
+                    _ => return Err("--youtube-restrict must be 0 (Off), 1 (Moderate), or 2 (Strict)".to_string()),
+                };
             }
             "--no-flush-dns" => flush_dns = false,
             "--pipe" => {
@@ -182,6 +193,26 @@ fn parse_args() -> Result<ServiceConfig, String> {
                 }
                 steam_interval_secs = secs;
             }
+            "--process-interval" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--process-interval requires seconds".to_string())?;
+                let secs: u64 = val
+                    .parse()
+                    .map_err(|_| "--process-interval must be a positive integer".to_string())?;
+                if secs == 0 {
+                    return Err("--process-interval must be at least 1 second".to_string());
+                }
+                process_interval_secs = secs;
+            }
+            "--block-tor-installers" => block_tor_installers = true,
+            "--test-block-process" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--test-block-process requires an executable basename (e.g. dg_decoy_test.exe)".to_string())?;
+                let validated = validate_block_exe_name(&val)?;
+                test_block_process = Some(validated);
+            }
             "--help" | "-h" => {
                 return Err("USAGE".to_string());
             }
@@ -193,6 +224,9 @@ fn parse_args() -> Result<ServiceConfig, String> {
 
     if console && service {
         return Err("cannot specify both --console and --service".to_string());
+    }
+    if service && test_block_process.is_some() {
+        return Err("--test-block-process is allowed only with --console for safe decoy testing".to_string());
     }
 
     let resolved_data_dir = data_dir.unwrap_or_else(|| {
@@ -216,6 +250,9 @@ fn parse_args() -> Result<ServiceConfig, String> {
         flush_dns,
         check_interval_secs,
         steam_interval_secs,
+        process_interval_secs,
+        block_tor_installers,
+        test_block_process,
     })
 }
 
@@ -229,13 +266,16 @@ fn print_usage() {
     println!("  --pipe <name>               Named Pipe path (default: {DEFAULT_PIPE_NAME})");
     println!("  --data-dir <path>           State/key directory (console: dev-data, service: %ProgramData%\\DesktopGuardian)");
     println!("  --enforce                   Enable live Windows hosts + HKLM DoH policy enforcement");
-    println!("  --enforce-safesearch        Also enforce Chromium ForceGoogleSafeSearch & ForceYouTubeRestrict");
-    println!("  --youtube-restrict <1|2>    YouTube Restricted Mode level (1=Moderate, 2=Strict; default: 2)");
+    println!("  --enforce-safesearch        Enforce Chromium ForceGoogleSafeSearch (YouTube Restrict stays OFF unless set)");
+    println!("  --youtube-restrict <0|1|2>  YouTube Restricted Mode (0=Off [default], 1=Moderate, 2=Strict)");
     println!("  --hosts-file <path>         Override hosts target path (enables live hosts patching for that file)");
     println!("  --doh-hkcu-prefix <prefix>  Enable live DoH policy writes under HKCU\\<prefix> (safe testing)");
     println!("  --no-flush-dns              Skip running 'ipconfig /flushdns' after hosts updates");
     println!("  --check-interval <secs>     Integrity check interval (default: {DEFAULT_CHECK_INTERVAL_SECS})");
     println!("  --steam-interval <secs>     Steam watcher poll interval (default: {DEFAULT_STEAM_INTERVAL_SECS})");
+    println!("  --process-interval <secs>   Anti-Tor process enforcer poll interval (default: {DEFAULT_PROCESS_INTERVAL_SECS})");
+    println!("  --block-tor-installers      Also terminate torbrowser-install*.exe / tor-browser-*.exe");
+    println!("  --test-block-process <exe>  Console-only decoy executable name for safe termination testing");
 }
 
 struct GuardState {
@@ -250,6 +290,8 @@ struct GuardState {
     doh: DohPolicyManager,
     dns: DnsStatus,
     steam: SteamWatcher,
+    processes: ProcessEnforcer,
+    process_interval_secs: u64,
     last_integrity_check: Option<u64>,
     check_interval_secs: u64,
 }
@@ -294,6 +336,12 @@ impl GuardState {
             doh,
             dns: DnsStatus::default(),
             steam: SteamWatcher::new(Box::new(LoggingSteamPolicyCheck)),
+            processes: ProcessEnforcer::new(
+                cfg.enforce,
+                cfg.block_tor_installers,
+                cfg.test_block_process.clone(),
+            ),
+            process_interval_secs: cfg.process_interval_secs,
             last_integrity_check: None,
             check_interval_secs: cfg.check_interval_secs,
         })
@@ -488,6 +536,43 @@ impl GuardState {
         }
     }
 
+    fn poll_processes(&mut self) {
+        let paused = self.paused_until(unix_now_secs()).is_some();
+        match self
+            .processes
+            .poll(paused, &self.config.blocked_processes)
+        {
+            Ok(events) => {
+                for ev in events {
+                    let path_info = ev
+                        .image_path
+                        .as_deref()
+                        .map(|p| format!(", path=\"{p}\""))
+                        .unwrap_or_default();
+                    if let Some(err) = ev.error {
+                        log_error(&format!(
+                            "[process-guard] Failed to terminate {} (pid={}, reason={}{path_info}): {err}",
+                            ev.exe_name, ev.pid, ev.reason
+                        ));
+                    } else if ev.dry_run {
+                        log_line(&format!(
+                            "[process-guard] DRY-RUN would terminate {} (pid={}, reason={}{path_info})",
+                            ev.exe_name, ev.pid, ev.reason
+                        ));
+                    } else {
+                        log_line(&format!(
+                            "[process-guard] Terminated {} (pid={}, reason={}{path_info})",
+                            ev.exe_name, ev.pid, ev.reason
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                log_error(&format!("[process-guard] Process scan error: {e}"));
+            }
+        }
+    }
+
     fn handle_request(&mut self, env: RequestEnvelope) -> ResponseEnvelope {
         if env.version != IPC_PROTOCOL_VERSION {
             return ResponseEnvelope::new(Response::Error {
@@ -508,6 +593,7 @@ impl GuardState {
                     .map(|sd| format!("{:?} until {}", sd.mode, sd.expires_at));
                 let (mode, dry_run) = self.mode_label();
                 let steam_snap = self.steam.snapshot();
+                let proc_snap = self.processes.snapshot();
 
                 Response::Status(ServiceStatus {
                     mode: mode.to_string(),
@@ -529,6 +615,10 @@ impl GuardState {
                     steam_running: steam_snap.running,
                     steam_pids: steam_snap.pids,
                     steam_policy_status: steam_snap.policy_status,
+                    process_enforcer_status: proc_snap.status,
+                    process_terminations: proc_snap.terminations,
+                    process_interval_secs: self.process_interval_secs,
+                    last_terminated_process: proc_snap.last_terminated,
                     last_integrity_check: self.last_integrity_check,
                     check_interval_secs: self.check_interval_secs,
                 })
@@ -911,11 +1001,13 @@ fn spawn_background_loop(
     state: Arc<Mutex<GuardState>>,
     check_interval: Duration,
     steam_interval: Duration,
+    process_interval: Duration,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let tick = Duration::from_millis(250);
         let mut next_check = Instant::now() + check_interval;
         let mut next_steam = Instant::now() + steam_interval;
+        let mut next_process = Instant::now() + process_interval;
 
         while !STOP_FLAG.load(Ordering::SeqCst) {
             thread::sleep(tick);
@@ -926,7 +1018,8 @@ fn spawn_background_loop(
             let now = Instant::now();
             let do_check = now >= next_check;
             let do_steam = now >= next_steam;
-            if !do_check && !do_steam {
+            let do_process = now >= next_process;
+            if !do_check && !do_steam && !do_process {
                 continue;
             }
 
@@ -938,6 +1031,10 @@ fn spawn_background_loop(
                 if do_steam {
                     guard.poll_steam();
                     next_steam = now + steam_interval;
+                }
+                if do_process {
+                    guard.poll_processes();
+                    next_process = now + process_interval;
                 }
             }
         }
@@ -951,6 +1048,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     let mut initial_state = GuardState::new(cfg)?;
     initial_state.run_integrity_check();
     initial_state.poll_steam();
+    initial_state.poll_processes();
 
     let (mode, dry_run) = initial_state.mode_label();
     let domain_count = initial_state.config.blocked_domains.len();
@@ -959,6 +1057,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     let hosts_status = initial_state.hosts.last_status().to_string();
     let doh_status = initial_state.doh.last_status().to_string();
     let steam_snap = initial_state.steam.snapshot();
+    let proc_snap = initial_state.processes.snapshot();
 
     log_line(&format!("Desktop Guardian service ({mode})"));
     log_line(&format!("  Pipe:            {}", cfg.pipe_name));
@@ -972,9 +1071,10 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
         "  Steam watcher:   running={} ({})",
         steam_snap.running, steam_snap.policy_status
     ));
+    log_line(&format!("  Process guard:   {}", proc_snap.status));
     log_line(&format!(
-        "  Intervals:       integrity={}s, steam={}s",
-        cfg.check_interval_secs, cfg.steam_interval_secs
+        "  Intervals:       integrity={}s, steam={}s, process={}s",
+        cfg.check_interval_secs, cfg.steam_interval_secs, cfg.process_interval_secs
     ));
     if dry_run {
         log_line("  Note:            Dry-run mode — real hosts file and HKLM policies are NOT modified.");
@@ -985,6 +1085,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
         Arc::clone(&state),
         Duration::from_secs(cfg.check_interval_secs),
         Duration::from_secs(cfg.steam_interval_secs),
+        Duration::from_secs(cfg.process_interval_secs),
     );
 
     let pipe_state = Arc::clone(&state);
@@ -1223,6 +1324,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             blocked_domains: vec!["example.com".to_string()],
             blocked_keywords: Vec::new(),
+            blocked_processes: Vec::new(),
             paused_until: None,
             updated_at: 1234,
         };

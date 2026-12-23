@@ -3,23 +3,23 @@
   "challenges": [
     {
       "id": "reflection-pause-default",
-      "title": "Intentional Pause Reflection",
+      "title": "Temporary Test Challenge",
       "category": "reflection",
       "actions": ["pause", "remove_domain", "remove_keyword", "quit_tray"],
       "case_sensitive": true,
       "normalize_whitespace": true,
-      "min_seconds": 10,
-      "text": "I am choosing to pause my guard intentionally and will restore protection."
+      "min_seconds": 0,
+      "text": "cat"
     },
     {
       "id": "reflection-uninstall-default",
-      "title": "Intentional Uninstall Confirmation",
+      "title": "Temporary Test Uninstall Challenge",
       "category": "reflection",
       "actions": ["uninstall"],
       "case_sensitive": true,
       "normalize_whitespace": true,
-      "min_seconds": 15,
-      "text": "I understand that removing Desktop Guardian disables protection on this device until I reinstall it."
+      "min_seconds": 0,
+      "text": "cat"
     }
   ]
 }

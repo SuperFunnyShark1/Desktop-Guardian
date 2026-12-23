@@ -7,7 +7,7 @@ use std::thread;
 
 use eframe::egui;
 use shared::challenge::{ChallengePrompt, ProtectedAction};
-use shared::domain::normalize_domain;
+use shared::domain::{normalize_domain, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
@@ -38,6 +38,9 @@ pub enum WorkerCmd {
     AddDomains {
         raw: String,
         existing: Vec<String>,
+    },
+    AddPreset {
+        name: String,
     },
     ImportListFile {
         path: PathBuf,
@@ -321,6 +324,74 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
     match cmd {
         WorkerCmd::ImportListFile { .. } => Vec::new(),
         WorkerCmd::FetchStatus => vec![fetch_status_event(pipe)],
+        WorkerCmd::AddPreset { name } => {
+            let Some(domains) = preset_domains(&name) else {
+                return vec![WorkerEvent::BulkImportDone(BulkImportReport {
+                    added: 0,
+                    duplicates: 0,
+                    invalid: 0,
+                    capped: 0,
+                    total_blocked: 0,
+                    warning: None,
+                    error: Some(format!("Unknown preset '{name}'.")),
+                })];
+            };
+            let list: Vec<String> = domains.iter().map(|s| (*s).to_string()).collect();
+            let ev = match call_pipe(
+                pipe,
+                Request::ImportDomains {
+                    domains: list,
+                    max_domains: None,
+                },
+            ) {
+                Ok(Response::DomainsImported {
+                    added,
+                    duplicates,
+                    invalid,
+                    capped,
+                    total_blocked,
+                    warning,
+                }) => WorkerEvent::BulkImportDone(BulkImportReport {
+                    added,
+                    duplicates,
+                    invalid,
+                    capped,
+                    total_blocked,
+                    warning,
+                    error: None,
+                }),
+                Ok(Response::Error { code, message }) => {
+                    WorkerEvent::BulkImportDone(BulkImportReport {
+                        added: 0,
+                        duplicates: 0,
+                        invalid: 0,
+                        capped: 0,
+                        total_blocked: 0,
+                        warning: None,
+                        error: Some(format!("[{code}] {message}")),
+                    })
+                }
+                Ok(other) => WorkerEvent::BulkImportDone(BulkImportReport {
+                    added: 0,
+                    duplicates: 0,
+                    invalid: 0,
+                    capped: 0,
+                    total_blocked: 0,
+                    warning: None,
+                    error: Some(format!("Unexpected response: {other:?}")),
+                }),
+                Err((msg, _)) => WorkerEvent::BulkImportDone(BulkImportReport {
+                    added: 0,
+                    duplicates: 0,
+                    invalid: 0,
+                    capped: 0,
+                    total_blocked: 0,
+                    warning: None,
+                    error: Some(msg),
+                }),
+            };
+            vec![ev, fetch_status_event(pipe)]
+        }
         WorkerCmd::AddKeyword { keyword } => {
             match call_pipe(pipe, Request::AddKeyword { keyword }) {
                 Ok(Response::KeywordAdded { keyword, .. }) => vec![

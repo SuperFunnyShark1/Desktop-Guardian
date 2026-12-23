@@ -69,3 +69,19 @@
   - `cargo test --workspace --offline`: **43 passed, 0 failed, 1 ignored** (`24` shared, `12` service + `1` ignored, `3` gui, `2` tray, `2` watchdog).
   - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 670.5 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 399.5 KB, `guard-tray.exe` 602 KB, `guard-gui.exe` 3.94 MB).
   - PowerShell AST syntax checks passed with zero `&&` operators; `-DryRun` verified for both `scripts/install.ps1` (with `-EnableSafeDns -EnableSafeSearch -YouTubeRestrict 2 -Harden`) and `scripts/uninstall.ps1`. No `-Harden`, `-EnableSafeDns`, `-EnableSafeSearch`, or live service changes were executed.
+
+### Phase 7 — Anti-Tor & Bypass Protection
+- **`LocalSystem` blocked-process enforcer (`crates/service/src/process_enforcer.rs`)**
+  - Shared `enumerate_processes()` ToolHelp helper (reused by `steam_watcher.rs`), polled every `2s` (`--process-interval`).
+  - Terminates `tor.exe`, `lyrebird.exe`, and **path-qualified** Tor Browser `firefox.exe` only (regular Mozilla Firefox is spared; failed `QueryFullProcessImageNameW` queries fail safe). Optional `--block-tor-installers` (`-BlockTorInstallers`) catches `torbrowser-install*.exe` / `tor-browser-*.exe`.
+  - Console-only `--test-block-process <exe>` guarded by `CRITICAL_PROCESS_DENYLIST` enables safe decoy testing without installing Tor.
+  - Added `#[serde(default)] pub blocked_processes: Vec<String>` to HMAC-signed `BlocklistConfig`, logged every termination to `guard-service.log`, and exposed status/counts/last-terminated in IPC, CLI, and GUI (`Process Guard` stat card).
+- **Brave built-in Tor disabled (`crates/service/src/doh_policy.rs`)**
+  - Added `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\TorDisabled = 1` (`REG_DWORD`) to `DOH_POLICIES` (6 → 7 entries) and cleaned up in `scripts/uninstall.ps1 -RemoveDoHPolicies`.
+- **Tor download domain preset & optional firewall rules**
+  - Added `TOR_PRESET_DOMAINS` (8 core Tor Project domains) in `crates/shared/src/domain.rs`, `guard-client.exe add-preset tor`, and GUI **Add Tor Domains** button (no challenge required).
+  - Added opt-in `-BlockTorPorts` (outbound TCP 9001/9030) in `scripts/install.ps1` and `-RemoveTorFirewallRules` in `scripts/uninstall.ps1`.
+- **Verification**
+  - `cargo test --workspace --offline`: **48 passed, 0 failed, 1 ignored** (`25` shared, `16` service + `1` ignored, `3` gui, `2` tray, `2` watchdog).
+  - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 697 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 410 KB, `guard-tray.exe` 608.5 KB, `guard-gui.exe` 3.94 MB).
+  - PowerShell AST (zero `&&`) and `-DryRun` checks passed for `-BlockTorPorts`, `-BlockTorInstallers`, and `-RemoveTorFirewallRules`. No `-BlockTorPorts`, `-Harden`, or live service changes were executed.

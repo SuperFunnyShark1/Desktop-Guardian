@@ -140,6 +140,93 @@ where
     Ok(set.into_iter().collect())
 }
 
+/// Core Tor Project domains used by the optional `add-preset tor` command and
+/// the GUI `Add Tor Domains` button (no challenge required).
+pub const TOR_PRESET_DOMAINS: &[&str] = &[
+    "torproject.org",
+    "dist.torproject.org",
+    "download.torproject.org",
+    "bridges.torproject.org",
+    "gettor.torproject.org",
+    "snowflake.torproject.org",
+    "check.torproject.org",
+    "gitlab.torproject.org",
+];
+
+/// Looks up a named domain preset (case-insensitive).
+pub fn preset_domains(name: &str) -> Option<&'static [&'static str]> {
+    if name.trim().eq_ignore_ascii_case("tor") {
+        Some(TOR_PRESET_DOMAINS)
+    } else {
+        None
+    }
+}
+
+/// Common generic and country-code TLDs used by the optional mirror/TLD variant
+/// helper (`add-variants` CLI and GUI checkbox).
+pub const COMMON_MIRROR_TLDS: &[&str] = &[
+    "com", "net", "org", "de", "es", "ru", "tv", "me", "cc", "to", "io", "xxx", "adult", "porn",
+];
+
+/// Generates common TLD mirror variants for a base name, domain, or URL
+/// (e.g., `erome` or `https://www.erome.de/foo` -> `erome.com`, `erome.net`, ..., `erome.porn`).
+///
+/// Rejects wildcards, IP literals, empty inputs, and malformed labels.
+pub fn generate_tld_variants(input: &str) -> Result<Vec<String>, DomainError> {
+    let mut s = input.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(DomainError::Empty);
+    }
+    if s.contains('*') {
+        return Err(DomainError::WildcardNotSupported);
+    }
+    if let Some(pos) = s.find("://") {
+        s = s[pos + 3..].to_string();
+    }
+    if let Some(pos) = s.find(['/', '?', '#']) {
+        s.truncate(pos);
+    }
+    if let Some(pos) = s.rfind('@') {
+        s = s[pos + 1..].to_string();
+    }
+    if s.starts_with('[') || s.contains(']') {
+        return Err(DomainError::IpLiteralNotSupported);
+    }
+    if let Some(pos) = s.rfind(':') {
+        let port = &s[pos + 1..];
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return Err(DomainError::InvalidPort);
+        }
+        s.truncate(pos);
+    }
+    let s = s.trim_end_matches('.');
+    if s.is_empty() {
+        return Err(DomainError::Empty);
+    }
+    if s.parse::<Ipv4Addr>().is_ok() {
+        return Err(DomainError::IpLiteralNotSupported);
+    }
+    let stripped = s.strip_prefix("www.").unwrap_or(s);
+    // If input already includes a TLD (e.g. `erome.com`), replace the final label.
+    let base = match stripped.rfind('.') {
+        Some(dot) => &stripped[..dot],
+        None => stripped,
+    };
+    if base.is_empty() {
+        return Err(DomainError::Empty);
+    }
+
+    let mut out = Vec::with_capacity(COMMON_MIRROR_TLDS.len());
+    for tld in COMMON_MIRROR_TLDS {
+        let candidate = format!("{base}.{tld}");
+        let canonical = normalize_domain(&candidate)?;
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +305,39 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(out, vec!["alpha.org", "example.com"]);
+    }
+
+    #[test]
+    fn tor_preset_domains_are_valid_and_unique() {
+        let preset = preset_domains("TOR").expect("tor preset should exist");
+        assert_eq!(preset.len(), 8);
+        let normalized = normalize_and_dedup(preset.iter().copied()).unwrap();
+        assert_eq!(normalized.len(), preset.len());
+        assert!(normalized.contains(&"torproject.org".to_string()));
+        assert!(normalized.contains(&"snowflake.torproject.org".to_string()));
+        assert!(normalized.contains(&"gitlab.torproject.org".to_string()));
+        assert!(preset_domains("unknown").is_none());
+    }
+
+    #[test]
+    fn generates_tld_variants_and_rejects_wildcards_or_ips() {
+        let from_bare = generate_tld_variants("erome").unwrap();
+        assert_eq!(from_bare.len(), COMMON_MIRROR_TLDS.len());
+        assert!(from_bare.contains(&"erome.com".to_string()));
+        assert!(from_bare.contains(&"erome.de".to_string()));
+        assert!(from_bare.contains(&"erome.porn".to_string()));
+
+        let from_url = generate_tld_variants("HTTPS://www.erome.de/a/b?x=1").unwrap();
+        assert_eq!(from_url, from_bare);
+
+        assert_eq!(
+            generate_tld_variants("*.erome"),
+            Err(DomainError::WildcardNotSupported)
+        );
+        assert_eq!(
+            generate_tld_variants("127.0.0.1"),
+            Err(DomainError::IpLiteralNotSupported)
+        );
+        assert_eq!(generate_tld_variants("   "), Err(DomainError::Empty));
     }
 }
