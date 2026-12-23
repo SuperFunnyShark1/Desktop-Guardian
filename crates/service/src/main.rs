@@ -629,13 +629,13 @@ impl GuardState {
         for ev in cef_events {
             if let Some(err) = ev.error {
                 log_error(&format!(
-                    "[steam-cef] Failed redirect for '{}' (rule={}): {err}",
-                    ev.target_url, ev.matched_rule
+                    "[steam-cef] Failed redirect for '{}' (rule={}, ts={}): {err}",
+                    ev.target_url, ev.matched_rule, ev.timestamp
                 ));
             } else {
                 log_line(&format!(
-                    "[steam-cef] Redirected '{}' (rule={}) -> https://store.steampowered.com/",
-                    ev.target_url, ev.matched_rule
+                    "[steam-cef] Redirected '{}' (rule={}, ts={}) -> https://store.steampowered.com/",
+                    ev.target_url, ev.matched_rule, ev.timestamp
                 ));
             }
         }

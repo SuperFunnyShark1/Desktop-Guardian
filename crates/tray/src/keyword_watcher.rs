@@ -24,75 +24,6 @@ pub const BROWSER_EXES: &[&str] = &[
     "opera.exe",
 ];
 
-pub const STEAM_EXES: &[&str] = &["steam.exe", "steamwebhelper.exe"];
-
-/// Returns `true` for Steam desktop client / embedded browser executables.
-/// Steam is NEVER terminated via `TerminateProcess`; matching pages trigger a
-/// non-destructive browser-back navigation command instead.
-pub fn is_steam_exe(exe_name: &str) -> bool {
-    let base = exe_name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(exe_name)
-        .trim();
-    STEAM_EXES.iter().any(|b| base.eq_ignore_ascii_case(b))
-}
-
-/// Pure, unit-testable guard for Steam foreground windows.
-///
-/// Matches:
-/// - Any URL matching an active `blocked_url_paths` entry (including query
-///   strings like `?l=spanish`).
-/// - Adult Only hub titles (`"adult only"`, `"solo para adultos"`) when
-///   `store.steampowered.com/adultonly` is blocked.
-/// - Store Preferences titles (`"store preferences"`, `"preferencias de la tienda"`)
-///   when `store.steampowered.com/account/preferences` is blocked.
-///
-/// Normal Steam Store pages (e.g., `store.steampowered.com/app/570/Dota_2/`)
-/// return `None`.
-pub fn evaluate_steam_check(
-    url_text: Option<&str>,
-    title_text: &str,
-    blocked_url_paths: &[String],
-) -> Option<String> {
-    if blocked_url_paths.is_empty() {
-        return None;
-    }
-
-    if let Some(url) = url_text {
-        let trimmed = url.trim();
-        if !trimmed.is_empty() {
-            for rule in blocked_url_paths {
-                if shared::url_path::url_matches_blocked_path(trimmed, rule) {
-                    return Some(rule.clone());
-                }
-            }
-        }
-    }
-
-    let lower_title = title_text.to_ascii_lowercase();
-    let adult_blocked = blocked_url_paths
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("store.steampowered.com/adultonly"));
-    if adult_blocked
-        && (lower_title.contains("adult only") || lower_title.contains("solo para adultos"))
-    {
-        return Some("store.steampowered.com/adultonly".to_string());
-    }
-
-    let prefs_blocked = blocked_url_paths
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("store.steampowered.com/account/preferences"));
-    if prefs_blocked
-        && (lower_title.contains("store preferences")
-            || lower_title.contains("preferencias de la tienda"))
-    {
-        return Some("store.steampowered.com/account/preferences".to_string());
-    }
-
-    None
-}
-
 /// Domains where the keyword watcher must never trigger `WM_CLOSE` (e.g., AI
 /// chat interfaces or repository management pages). Matches exact host or
 /// subdomain.
@@ -233,7 +164,6 @@ fn log_event(msg: &str) {
 #[derive(Default)]
 struct WatcherPolicy {
     keywords: Vec<String>,
-    blocked_url_paths: Vec<String>,
     paused: bool,
 }
 
@@ -242,7 +172,6 @@ fn refresh_policy(pipe_name: &str) -> Option<WatcherPolicy> {
         Ok(reply) => match reply.response {
             Response::Status(st) => Some(WatcherPolicy {
                 keywords: st.blocked_keywords,
-                blocked_url_paths: st.blocked_url_paths,
                 paused: st.paused,
             }),
             _ => None,
@@ -295,13 +224,10 @@ mod win_watcher {
     };
 
     use super::{
-        evaluate_browser_check, evaluate_steam_check, extract_url_host, is_browser_exe,
-        is_steam_exe, log_event, refresh_policy, should_close_with_cooldown, CLOSE_COOLDOWN_MS,
-        DEFAULT_ALLOWLISTED_DOMAINS, POLL_INTERVAL_MS, STATUS_REFRESH_SECS,
+        evaluate_browser_check, extract_url_host, is_browser_exe, log_event, refresh_policy,
+        should_close_with_cooldown, CLOSE_COOLDOWN_MS, DEFAULT_ALLOWLISTED_DOMAINS,
+        POLL_INTERVAL_MS, STATUS_REFRESH_SECS,
     };
-
-    const WM_APPCOMMAND: u32 = 0x0319;
-    const APPCOMMAND_BROWSER_BACKWARD: isize = 1;
 
     struct ComGuard;
     impl Drop for ComGuard {
@@ -490,43 +416,15 @@ mod win_watcher {
                 next_refresh = now + Duration::from_secs(STATUS_REFRESH_SECS);
             }
 
-            if !policy.paused
-                && (!policy.keywords.is_empty() || !policy.blocked_url_paths.is_empty())
-            {
+            // Steam (steam.exe / steamwebhelper.exe) is strictly excluded from
+            // UI Automation to avoid latching Chromium/CEF into full
+            // accessibility mode (which stalls scrolling until restart).
+            // Steam URL blocking lives exclusively in the CEF DevTools watcher.
+            if !policy.paused && !policy.keywords.is_empty() {
                 let hwnd = unsafe { GetForegroundWindow() };
                 if !hwnd.is_null() {
                     if let Some(exe) = process_exe_name(hwnd) {
-                        if !policy.blocked_url_paths.is_empty() && is_steam_exe(&exe) {
-                            let url_text = uia
-                                .as_ref()
-                                .and_then(|u| read_address_bar_via_uia(u, hwnd));
-                            let title_text = window_title(hwnd);
-                            if let Some(matched_path) = evaluate_steam_check(
-                                url_text.as_deref(),
-                                &title_text,
-                                &policy.blocked_url_paths,
-                            ) {
-                                if should_close_with_cooldown(
-                                    &mut last_closed,
-                                    hwnd as isize,
-                                    now,
-                                    cooldown,
-                                ) {
-                                    let src = url_text.as_deref().unwrap_or(title_text.as_str());
-                                    log_event(&format!(
-                                        "Steam guard matched '{matched_path}' in {exe} (hwnd={hwnd:p}, source=\"{src}\"); sending APPCOMMAND_BROWSER_BACKWARD (never TerminateProcess)."
-                                    ));
-                                    unsafe {
-                                        PostMessageW(
-                                            hwnd,
-                                            WM_APPCOMMAND,
-                                            hwnd as usize,
-                                            APPCOMMAND_BROWSER_BACKWARD << 16,
-                                        );
-                                    }
-                                }
-                            }
-                        } else if !policy.keywords.is_empty() && is_browser_exe(&exe) {
+                        if is_browser_exe(&exe) {
                             let url_text = uia
                                 .as_ref()
                                 .and_then(|u| read_address_bar_via_uia(u, hwnd));
@@ -693,56 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn steam_guard_matches_adult_only_and_preferences_only() {
-        assert!(is_steam_exe("steam.exe"));
-        assert!(is_steam_exe(r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe"));
-        assert!(!is_steam_exe("chrome.exe"));
-
-        let rules = vec![
-            "store.steampowered.com/adultonly".to_string(),
-            "store.steampowered.com/account/preferences".to_string(),
-        ];
-
-        // Adult Only URL (with query string) & English/Spanish titles -> matched
-        assert_eq!(
-            evaluate_steam_check(
-                Some("https://store.steampowered.com/adultonly/?l=spanish"),
-                "Steam",
-                &rules
-            ),
-            Some("store.steampowered.com/adultonly".to_string())
-        );
-        assert_eq!(
-            evaluate_steam_check(None, "Adult Only Sexual Content - Steam", &rules),
-            Some("store.steampowered.com/adultonly".to_string())
-        );
-        assert_eq!(
-            evaluate_steam_check(None, "Solo para adultos - Steam", &rules),
-            Some("store.steampowered.com/adultonly".to_string())
-        );
-
-        // Store Preferences -> matched when in rules
-        assert_eq!(
-            evaluate_steam_check(None, "Store Preferences", &rules),
-            Some("store.steampowered.com/account/preferences".to_string())
-        );
-
-        // Normal Steam store page -> MUST NOT match
-        assert_eq!(
-            evaluate_steam_check(
-                Some("https://store.steampowered.com/app/570/Dota_2/"),
-                "Dota 2 on Steam",
-                &rules
-            ),
-            None
-        );
-
-        // Preferences removed from rules -> Store Preferences allowed
-        let adult_only = vec!["store.steampowered.com/adultonly".to_string()];
-        assert_eq!(
-            evaluate_steam_check(None, "Store Preferences", &adult_only),
-            None
-        );
+    fn steam_exes_are_excluded_from_uia_browser_list() {
+        assert!(!is_browser_exe("steam.exe"));
+        assert!(!is_browser_exe("STEAM.EXE"));
+        assert!(!is_browser_exe("steamwebhelper.exe"));
+        assert!(!is_browser_exe(
+            r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe"
+        ));
     }
 
     #[test]
