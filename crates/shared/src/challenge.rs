@@ -18,8 +18,10 @@ pub const EMBEDDED_CHALLENGES_JSON: &str = include_str!("../../../challenges/cha
 #[serde(rename_all = "snake_case")]
 pub enum ChallengeActionKind {
     RemoveDomain,
+    RemoveKeyword,
     Pause,
     Uninstall,
+    QuitTray,
 }
 
 /// Privileged action that requires passing a `Challenge` first.
@@ -27,24 +29,30 @@ pub enum ChallengeActionKind {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProtectedAction {
     RemoveDomain { domain: String },
+    RemoveKeyword { keyword: String },
     Pause { minutes: u32 },
     Uninstall,
+    QuitTray,
 }
 
 impl ProtectedAction {
     pub fn kind(&self) -> ChallengeActionKind {
         match self {
             ProtectedAction::RemoveDomain { .. } => ChallengeActionKind::RemoveDomain,
+            ProtectedAction::RemoveKeyword { .. } => ChallengeActionKind::RemoveKeyword,
             ProtectedAction::Pause { .. } => ChallengeActionKind::Pause,
             ProtectedAction::Uninstall => ChallengeActionKind::Uninstall,
+            ProtectedAction::QuitTray => ChallengeActionKind::QuitTray,
         }
     }
 
     pub fn description(&self) -> String {
         match self {
             ProtectedAction::RemoveDomain { domain } => format!("remove domain '{domain}'"),
+            ProtectedAction::RemoveKeyword { keyword } => format!("remove keyword '{keyword}'"),
             ProtectedAction::Pause { minutes } => format!("pause protection for {minutes} minute(s)"),
             ProtectedAction::Uninstall => "authorize uninstall".to_string(),
+            ProtectedAction::QuitTray => "quit the tray browser watcher".to_string(),
         }
     }
 }
@@ -427,6 +435,8 @@ mod tests {
         assert_eq!(bank.schema_version, 1);
         assert!(!bank.matching(ChallengeActionKind::Pause).is_empty());
         assert!(!bank.matching(ChallengeActionKind::RemoveDomain).is_empty());
+        assert!(!bank.matching(ChallengeActionKind::RemoveKeyword).is_empty());
+        assert!(!bank.matching(ChallengeActionKind::QuitTray).is_empty());
         assert!(!bank.matching(ChallengeActionKind::Uninstall).is_empty());
     }
 

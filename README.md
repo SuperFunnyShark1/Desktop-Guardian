@@ -6,7 +6,8 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 
 - **Low resource footprint:** Native Windows binaries (`guard-service.exe`, `guard-watchdog.exe`, `guard-client.exe`, `guard-tray.exe`, and `guard-gui.exe`) with no Electron, WebView2, Docker, or Conda runtime. `guard-gui.exe` runs on demand using `eframe`/`egui` with the lightweight `glow` backend and exits completely when closed.
 - **Browser-independent blocking:** Enforces a managed block section (`0.0.0.0` and `::`) in the Windows `hosts` file plus browser DNS-over-HTTPS (DoH) disable policies via `HKLM` for Chrome, Edge, Brave, Vivaldi, and Firefox (`Locked = 1`)—no removable browser extensions.
-- **Optional Safe DNS layer (`-EnableSafeDns`):** Configures active non-virtual network adapters to use CleanBrowsing's filtering DNS so adult sites are blocked immediately on fresh installs without committing personal domain lists to Git.
+- **Optional Safe DNS layer (`-EnableSafeDns`) & SafeSearch (`-EnableSafeSearch`):** Configures active non-virtual network adapters to use CleanBrowsing's filtering DNS so adult sites are blocked immediately without committing personal domain lists to Git. `status` and the Overview dashboard expose active DNS resolver checks (detecting filtering DNS vs DHCP drift). Opt-in `-EnableSafeSearch` adds Chromium SafeSearch / YouTube Restricted Mode registry policies.
+- **Bulk domain import & browser keyword watcher:** Stream-import plain domain lists or `hosts`-format files locally (`import-list` CLI or GUI `Import List...`, capped at `10,000` total domains by default). `guard-tray.exe` runs a Session 1 UI Automation foreground browser keyword watcher (no `WH_KEYBOARD_LL` global keyboard hook) that closes matching browser windows with a 2.5 s cooldown.
 - **Tamper resistance:** Dual Windows Services (`DesktopGuardianService` + `DesktopGuardianWatchdog`) running as `LocalSystem`, SCM auto-restart recovery (`sc failure`), HMAC-SHA256–signed config and stand-down state, atomic ACL-preserving `hosts` writes, and opt-in `-Harden` ACL/service-DACL lockdown.
 - **Challenge-gated actions:** Adding domains requires no challenge; removing domains, pausing protection, and uninstalling require passing a timed challenge stored in the portable `challenges/` folder (embedded at compile time via `include_str!`).
 - **System tray launcher & Steam-inspired dark dashboard:** Ultra-light `guard-tray.exe` stays in the taskbar (`HKLM\...\Run`). Left-click launches or focuses `guard-gui.exe` (dark sidebar dashboard with Overview, Add Domain, Blocked Sites, Pause, Uninstall, and an anti-copy-paste Challenge view). Right-click opens a tiny 2-item menu (`Open Desktop Guardian`, `Quit Tray`).
@@ -18,8 +19,8 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 | --- | --- | --- |
 | `guard-service.exe` | Enforces `hosts`, DoH policies, integrity loop, Steam watcher, and Named Pipe IPC server | `LocalSystem` Windows Service |
 | `guard-watchdog.exe` | Monitors `DesktopGuardianService` and restarts it unless an HMAC-signed stand-down state is active | `LocalSystem` Windows Service |
-| `guard-client.exe` | Lightweight CLI for `status`, `add`, `remove`, `pause`, and `uninstall-token` | Standard / interactive user |
-| `guard-tray.exe` | Ultra-light taskbar launcher (left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
+| `guard-client.exe` | Lightweight CLI for `status`, `add`, `import-list`, `remove`, `keywords`, `add-keyword`, `remove-keyword`, `pause`, and `uninstall-token` | Standard / interactive user |
+| `guard-tray.exe` | Ultra-light taskbar launcher + Session 1 UIA browser keyword watcher (no `WH_KEYBOARD_LL`; left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
 | `guard-gui.exe` | On-demand Steam-inspired dark dashboard (`eframe`/`egui` `glow`, exits on close) | Interactive user (on demand) |
 
 ```text
@@ -37,7 +38,7 @@ Desktop-Guardian/
 │   ├── tray/            # guard-tray.exe (lightweight launcher)
 │   └── gui/             # guard-gui.exe (Steam-inspired dark dashboard)
 ├── scripts/
-│   ├── install.ps1      # Supports -DryRun, -Enforce, -Start, -SourceDir, -EnableSafeDns, -Harden
+│   ├── install.ps1      # Supports -DryRun, -Enforce, -Start, -SourceDir, -EnableSafeDns, -EnableSafeSearch, -Harden
 │   └── uninstall.ps1    # Supports -DryRun, HMAC stand-down check, -RemoveSafeDns, full cleanup
 └── .github/workflows/
     └── release.yml      # Builds Windows x64 release zip + SHA256SUMS.txt on v* tags
@@ -86,20 +87,56 @@ On a fresh install, `blocklist.json` starts empty (no personal adult domains are
 
 Select the stricter profile with `-EnableSafeDns -SafeDnsProfile Family`. Revert adapters to DHCP DNS during uninstall with `-RemoveSafeDns`.
 
+### Opt-in Browser SafeSearch Policies (`-EnableSafeSearch`)
+
+Passing `-EnableSafeSearch` (with optional `-YouTubeRestrict 2` Strict [default] or `1` Moderate) passes `--enforce-safesearch --youtube-restrict <1|2>` to `guard-service.exe`, enforcing these verified `HKLM\SOFTWARE\Policies\...` `REG_DWORD` keys:
+
+| Browser | Policy Key | Values |
+| --- | --- | --- |
+| Chrome (`Google\Chrome`) | `ForceGoogleSafeSearch`, `ForceYouTubeRestrict` | `1`, `2` (Strict) or `1` (Moderate) |
+| Edge (`Microsoft\Edge`) | `ForceGoogleSafeSearch`, `ForceYouTubeRestrict` | `1`, `2` (Strict) or `1` (Moderate) |
+| Brave (`BraveSoftware\Brave`) | `ForceGoogleSafeSearch`, `ForceYouTubeRestrict` | `1`, `2` (Strict) or `1` (Moderate) |
+| Vivaldi (`Vivaldi`) | `ForceGoogleSafeSearch`, `ForceYouTubeRestrict` | `1`, `2` (Strict) or `1` (Moderate) |
+| Firefox | *(none)* | Firefox has **no** native `ForceGoogleSafeSearch` / `ForceYouTubeRestrict` registry policy—rely on `-EnableSafeDns` + locked DoH disable. |
+
+`uninstall.ps1 -RemoveDoHPolicies` removes both DoH and SafeSearch keys.
+
+### Bulk Domain List Import & DNS Performance
+
+Import a local plain domain list or standard `hosts`-format file (`#` comments, `0.0.0.0`/`127.0.0.1`/`::` prefixes, inline comments stripped; normalized and deduplicated; wildcards/invalid lines skipped):
+
+```powershell
+& "C:\Program Files\Desktop Guardian\guard-client.exe" import-list "C:\path\to\domains.txt" --max-domains 10000
+```
+
+Or click **Import List...** on the **Add Domain** page in `guard-gui.exe`. Keep imported lists strictly local in `C:\ProgramData\DesktopGuardian` (never committed to Git).
+
+> **Performance note:** Very large Windows `hosts` files can slow down the `Dnscache` service. Desktop Guardian caps bulk imports at `10,000` total domains by default. For 100k+ blocklists, use `-EnableSafeDns` or a dedicated filtering DNS resolver (e.g., NextDNS or Control D) instead of stuffing the `hosts` file.
+
+### Browser Keyword Watcher (Session 1, No Keyboard Hook)
+
+`guard-tray.exe` polls every ~500 ms **only** when the active foreground window belongs to a known browser executable (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `firefox.exe`, `opera.exe`). It reads the address bar via Windows UI Automation (`IUIAutomation`, falling back to `GetWindowTextW`)—it does **not** install a global keyboard hook (`WH_KEYBOARD_LL`), avoiding keylogger-like AV/anti-cheat heuristics.
+
+When an HMAC-protected keyword matches (ASCII word-boundary, case-insensitive) while protection is active, it posts `WM_CLOSE` to that browser window (2.5 s per-HWND cooldown) and logs the event to `%TEMP%\guard-tray.log`. Non-browser windows (VS Code, PowerShell, `guard-gui.exe`) are never closed. Manage keywords via the **Keywords** sidebar page in `guard-gui.exe` or CLI (adding requires no challenge; removing requires passing the challenge). When protection is active, **Quit Tray** routes through `guard-gui.exe --quit-tray` and requires the challenge before exiting.
+
 ## Everyday Usage
 
-- **Tray icon (`guard-tray.exe`):** Registered automatically under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (`DesktopGuardianTray`). Click or right-click to check **Status**, **Add Domain...** (comma- or newline-separated, no challenge), **Pause Protection...**, **Remove Domain...**, or **Uninstall...**.
+- **Tray icon & dashboard (`guard-tray.exe` / `guard-gui.exe`):** Registered automatically under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (`DesktopGuardianTray`). Left-click opens `guard-gui.exe` (Overview, Add Domain / Import List, Blocked Sites, Keywords, Pause, Uninstall); right-click opens a 2-item menu (`Open Desktop Guardian`, `Quit Tray`).
 - **CLI (`guard-client.exe`):**
 
   ```powershell
   & "C:\Program Files\Desktop Guardian\guard-client.exe" status
   & "C:\Program Files\Desktop Guardian\guard-client.exe" add "example.org"
+  & "C:\Program Files\Desktop Guardian\guard-client.exe" import-list "C:\path\to\list.txt" --max-domains 10000
   & "C:\Program Files\Desktop Guardian\guard-client.exe" remove "example.org"
+  & "C:\Program Files\Desktop Guardian\guard-client.exe" keywords
+  & "C:\Program Files\Desktop Guardian\guard-client.exe" add-keyword "decoyword"
+  & "C:\Program Files\Desktop Guardian\guard-client.exe" remove-keyword "decoyword"
   & "C:\Program Files\Desktop Guardian\guard-client.exe" pause 15
   & "C:\Program Files\Desktop Guardian\guard-client.exe" uninstall-token
   ```
 
-- **Adding domains** requires no challenge. **Removing domains, pausing, and uninstalling** require passing the timed challenge from `challenges/challenges.json`.
+- **Adding domains or keywords** requires no challenge. **Removing domains/keywords, pausing, quitting the tray while active, and uninstalling** require passing the timed challenge from `challenges/challenges.json`.
 
 ## Named Pipe Security Model
 
@@ -198,11 +235,12 @@ icacls.exe "C:\ProgramData\DesktopGuardian\*" /reset /T /C
 notepad "C:\Windows\System32\drivers\etc\hosts"   # delete BEGIN/END DESKTOP-GUARDIAN block
 ipconfig /flushdns
 
-# 6. (Optional) Remove browser DoH policy values
-Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave" -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Vivaldi" -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+# 6. (Optional) Remove browser DoH and SafeSearch policy values
+foreach ($p in @("HKLM:\SOFTWARE\Policies\Google\Chrome", "HKLM:\SOFTWARE\Policies\Microsoft\Edge", "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "HKLM:\SOFTWARE\Policies\Vivaldi")) {
+    Remove-ItemProperty -Path $p -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $p -Name "ForceGoogleSafeSearch" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $p -Name "ForceYouTubeRestrict" -ErrorAction SilentlyContinue
+}
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Enabled" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Locked" -ErrorAction SilentlyContinue
 

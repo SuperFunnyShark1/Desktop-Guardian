@@ -7,6 +7,8 @@
 //! - Left-click cat icon: launch or focus `guard-gui.exe`.
 //! - Right-click cat icon: tiny 2-item native Win32 menu (`Open Desktop Guardian`, `Quit Tray`).
 
+mod keyword_watcher;
+
 #[cfg(windows)]
 mod win_app {
     use std::collections::VecDeque;
@@ -17,10 +19,12 @@ mod win_app {
     use std::path::PathBuf;
     use std::process::Command;
     use std::ptr;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use shared::ipc::DEFAULT_PIPE_NAME;
+    use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
+    use shared::pipe::send_request;
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -38,6 +42,7 @@ mod win_app {
 
     const WM_DG_TRAY_EVENT: u32 = WM_APP + 1;
     const WM_DG_OPEN_GUI: u32 = WM_APP + 2;
+    const WM_DG_AUTHORIZED_QUIT: u32 = WM_APP + 3;
 
     const MENU_CMD_OPEN: usize = 1;
     const MENU_CMD_QUIT: usize = 2;
@@ -116,8 +121,8 @@ mod win_app {
         false
     }
 
-    fn open_or_focus_gui() {
-        if focus_existing_gui() {
+    fn open_gui_with_arg(extra_arg: Option<&str>) {
+        if extra_arg.is_none() && focus_existing_gui() {
             return;
         }
 
@@ -138,17 +143,51 @@ mod win_app {
         if pipe != DEFAULT_PIPE_NAME {
             cmd.arg("--pipe").arg(pipe);
         }
+        if let Some(arg) = extra_arg {
+            cmd.arg(arg);
+        }
 
         match cmd.spawn() {
             Ok(child) => {
                 debug_log(&format!(
-                    "Spawned '{}' (pid={})",
+                    "Spawned '{}' {:?} (pid={})",
                     gui_path.display(),
+                    extra_arg,
                     child.id()
                 ));
             }
             Err(e) => {
                 debug_log(&format!("Failed to spawn '{}': {e}", gui_path.display()));
+            }
+        }
+    }
+
+    fn open_or_focus_gui() {
+        open_gui_with_arg(None);
+    }
+
+    fn request_quit_tray() {
+        let pipe = PIPE_NAME
+            .get()
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_PIPE_NAME);
+        let active = match send_request(pipe, &RequestEnvelope::new(Request::Status)) {
+            Ok(reply) => match reply.response {
+                Response::Status(st) => !st.paused,
+                _ => false,
+            },
+            // Allow direct exit if service is unreachable so dev cleanup isn't stuck.
+            Err(_) => false,
+        };
+
+        if active {
+            debug_log("Protection is active; launching guard-gui --quit-tray for challenge gate.");
+            open_gui_with_arg(Some("--quit-tray"));
+        } else {
+            debug_log("Protection paused or service offline; exiting tray directly.");
+            TRAY_HANDLE.store(false, Ordering::SeqCst);
+            unsafe {
+                PostQuitMessage(0);
             }
         }
     }
@@ -212,12 +251,7 @@ mod win_app {
 
             match cmd as usize {
                 MENU_CMD_OPEN => open_or_focus_gui(),
-                MENU_CMD_QUIT => {
-                    TRAY_HANDLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
-                }
+                MENU_CMD_QUIT => request_quit_tray(),
                 _ => {}
             }
         } else if let Ok(mut open) = lock.lock() {
@@ -235,6 +269,12 @@ mod win_app {
             WM_DG_OPEN_GUI => {
                 debug_log("WM_DG_OPEN_GUI received from duplicate tray launch");
                 open_or_focus_gui();
+                return 0;
+            }
+            WM_DG_AUTHORIZED_QUIT => {
+                debug_log("WM_DG_AUTHORIZED_QUIT received after challenge passed; exiting tray.");
+                TRAY_HANDLE.store(false, Ordering::SeqCst);
+                PostQuitMessage(0);
                 return 0;
             }
             WM_DG_TRAY_EVENT => {
@@ -383,10 +423,18 @@ mod win_app {
         };
         TRAY_HANDLE.store(true, std::sync::atomic::Ordering::SeqCst);
 
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher_pipe = PIPE_NAME
+            .get()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_string());
+        let watcher_handle =
+            super::keyword_watcher::spawn_keyword_watcher(watcher_pipe, Arc::clone(&watcher_stop));
+
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
             let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-            if ret <= 0 || !TRAY_HANDLE.load(std::sync::atomic::Ordering::SeqCst) {
+            if ret <= 0 || !TRAY_HANDLE.load(Ordering::SeqCst) {
                 break;
             }
             unsafe {
@@ -394,6 +442,8 @@ mod win_app {
                 DispatchMessageW(&msg);
             }
         }
+        watcher_stop.store(true, Ordering::SeqCst);
+        let _ = watcher_handle.join();
         debug_log("guard-tray exited cleanly.");
     }
 }

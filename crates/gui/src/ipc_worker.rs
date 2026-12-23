@@ -1,3 +1,7 @@
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -5,6 +9,7 @@ use eframe::egui;
 use shared::challenge::{ChallengePrompt, ProtectedAction};
 use shared::domain::normalize_domain;
 use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
+use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 
 #[derive(Debug, Clone)]
@@ -17,11 +22,30 @@ pub struct AddDomainsReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct BulkImportReport {
+    pub added: usize,
+    pub duplicates: usize,
+    pub invalid: usize,
+    pub capped: usize,
+    pub total_blocked: usize,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerCmd {
     FetchStatus,
     AddDomains {
         raw: String,
         existing: Vec<String>,
+    },
+    ImportListFile {
+        path: PathBuf,
+        existing: Vec<String>,
+        max_domains: usize,
+    },
+    AddKeyword {
+        keyword: String,
     },
     RequestChallenge {
         action: ProtectedAction,
@@ -41,6 +65,15 @@ pub enum WorkerEvent {
         is_pipe_missing: bool,
     },
     AddDomainsDone(AddDomainsReport),
+    BulkImportProgress {
+        sent: usize,
+        total: usize,
+    },
+    BulkImportDone(BulkImportReport),
+    KeywordAdded {
+        keyword: String,
+    },
+    KeywordErr(String),
     ChallengeReady(ChallengePrompt),
     ChallengeRequestErr(String),
     ChallengeWait {
@@ -71,6 +104,15 @@ impl IpcWorker {
 
         thread::spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
+                if let WorkerCmd::ImportListFile {
+                    path,
+                    existing,
+                    max_domains,
+                } = cmd
+                {
+                    handle_import_file(&pipe_name, path, existing, max_domains, &ev_tx, &ctx);
+                    continue;
+                }
                 let events = handle_cmd(&pipe_name, cmd);
                 for ev in events {
                     if ev_tx.send(ev).is_err() {
@@ -159,9 +201,141 @@ fn fetch_status_event(pipe: &str) -> WorkerEvent {
     }
 }
 
+fn handle_import_file(
+    pipe: &str,
+    path: PathBuf,
+    existing: Vec<String>,
+    max_domains: usize,
+    ev_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let cap = if max_domains == 0 {
+        DEFAULT_MAX_DOMAINS
+    } else {
+        max_domains
+    };
+    let existing_set: BTreeSet<String> = existing.into_iter().collect();
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = ev_tx.send(WorkerEvent::BulkImportDone(BulkImportReport {
+                added: 0,
+                duplicates: 0,
+                invalid: 0,
+                capped: 0,
+                total_blocked: existing_set.len(),
+                warning: None,
+                error: Some(format!("Failed to open '{}': {e}", path.display())),
+            }));
+            ctx.request_repaint();
+            return;
+        }
+    };
+    let parsed = match parse_import_stream(BufReader::new(file), &existing_set, cap) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ev_tx.send(WorkerEvent::BulkImportDone(BulkImportReport {
+                added: 0,
+                duplicates: 0,
+                invalid: 0,
+                capped: 0,
+                total_blocked: existing_set.len(),
+                warning: None,
+                error: Some(format!("Failed to parse '{}': {e}", path.display())),
+            }));
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let mut total_added = 0usize;
+    let mut total_dups = parsed.skipped_duplicates;
+    let mut total_invalid = parsed.skipped_invalid;
+    let mut total_capped = parsed.skipped_cap;
+    let mut total_blocked = existing_set.len();
+    let mut warning = parsed.warning;
+    let mut error = None;
+    let total_to_send = parsed.new_domains.len();
+    let mut sent = 0usize;
+
+    for chunk in parsed.new_domains.chunks(IMPORT_CHUNK_SIZE) {
+        match call_pipe(
+            pipe,
+            Request::ImportDomains {
+                domains: chunk.to_vec(),
+                max_domains: Some(cap),
+            },
+        ) {
+            Ok(Response::DomainsImported {
+                added,
+                duplicates,
+                invalid,
+                capped,
+                total_blocked: total,
+                warning: w,
+            }) => {
+                total_added += added;
+                total_dups += duplicates;
+                total_invalid += invalid;
+                total_capped += capped;
+                total_blocked = total;
+                if w.is_some() {
+                    warning = w;
+                }
+                sent += chunk.len();
+                let _ = ev_tx.send(WorkerEvent::BulkImportProgress {
+                    sent,
+                    total: total_to_send,
+                });
+                ctx.request_repaint();
+            }
+            Ok(Response::Error { code, message }) => {
+                error = Some(format!("[{code}] {message}"));
+                break;
+            }
+            Ok(other) => {
+                error = Some(format!("Unexpected response: {other:?}"));
+                break;
+            }
+            Err((msg, _)) => {
+                error = Some(msg);
+                break;
+            }
+        }
+    }
+
+    let _ = ev_tx.send(WorkerEvent::BulkImportDone(BulkImportReport {
+        added: total_added,
+        duplicates: total_dups,
+        invalid: total_invalid,
+        capped: total_capped,
+        total_blocked,
+        warning,
+        error,
+    }));
+    let _ = ev_tx.send(fetch_status_event(pipe));
+    ctx.request_repaint();
+}
+
 fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
     match cmd {
+        WorkerCmd::ImportListFile { .. } => Vec::new(),
         WorkerCmd::FetchStatus => vec![fetch_status_event(pipe)],
+        WorkerCmd::AddKeyword { keyword } => {
+            match call_pipe(pipe, Request::AddKeyword { keyword }) {
+                Ok(Response::KeywordAdded { keyword, .. }) => vec![
+                    WorkerEvent::KeywordAdded { keyword },
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::KeywordErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::KeywordErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::KeywordErr(msg)],
+            }
+        }
         WorkerCmd::AddDomains { raw, existing } => {
             let (to_add, already_blocked, rejected) = classify_domain_entries(&raw, &existing);
             let mut added = Vec::new();
@@ -244,11 +418,22 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     domain: domain.clone(),
                     token,
                 },
+                ProtectedAction::RemoveKeyword { keyword } => Request::RemoveKeyword {
+                    keyword: keyword.clone(),
+                    token,
+                },
                 ProtectedAction::Pause { minutes } => Request::Pause {
                     minutes: *minutes,
                     token,
                 },
                 ProtectedAction::Uninstall => Request::UninstallToken { token },
+                ProtectedAction::QuitTray => {
+                    return vec![WorkerEvent::ActionSucceeded {
+                        action,
+                        message: "Quit tray authorized. Closing tray icon...".to_string(),
+                        stand_down_file: None,
+                    }];
+                }
             };
 
             match call_pipe(pipe, follow_req) {
@@ -256,6 +441,17 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     WorkerEvent::ActionSucceeded {
                         action,
                         message: format!("Removed '{domain}'. Total blocked: {total_blocked}."),
+                        stand_down_file: None,
+                    },
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::KeywordRemoved {
+                    keyword,
+                    total_keywords,
+                }) => vec![
+                    WorkerEvent::ActionSucceeded {
+                        action,
+                        message: format!("Removed keyword '{keyword}'. Total keywords: {total_keywords}."),
                         stand_down_file: None,
                     },
                     fetch_status_event(pipe),

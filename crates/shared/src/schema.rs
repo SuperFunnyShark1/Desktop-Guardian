@@ -16,6 +16,8 @@ pub fn unix_now_secs() -> u64 {
 pub struct BlocklistConfig {
     pub schema_version: u32,
     pub blocked_domains: Vec<String>,
+    #[serde(default)]
+    pub blocked_keywords: Vec<String>,
     pub paused_until: Option<u64>,
     pub updated_at: u64,
 }
@@ -25,6 +27,7 @@ impl Default for BlocklistConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             blocked_domains: Vec::new(),
+            blocked_keywords: Vec::new(),
             paused_until: None,
             updated_at: unix_now_secs(),
         }

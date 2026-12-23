@@ -22,6 +22,13 @@
                           185.228.168.168, 185.228.169.168
                           2a0d:2a00:1::, 2a0d:2a00:2::
 
+    Opt-in -EnableSafeSearch adds Chromium-only HKLM SafeSearch / YouTube
+    Restricted Mode policies (Chrome, Edge, Brave, Vivaldi):
+      - ForceGoogleSafeSearch = 1 (REG_DWORD)
+      - ForceYouTubeRestrict  = 2 (Strict, default) or 1 (Moderate)
+    Firefox has no native ForceGoogleSafeSearch/ForceYouTubeRestrict registry
+    policy and relies on SafeDNS + locked DoH disable.
+
     Opt-in -Harden applies:
       - Restrictive icacls ACLs on InstallDir and DataDir (using locale-
         independent SIDs: SYSTEM, Administrators, Users).
@@ -44,6 +51,9 @@ param(
     [switch]$EnableSafeDns,
     [ValidateSet("Adult", "Family")]
     [string]$SafeDnsProfile = "Adult",
+    [switch]$EnableSafeSearch,
+    [ValidateSet(1, 2)]
+    [int]$YouTubeRestrict = 2,
     [switch]$Harden,
     [switch]$DryRun
 )
@@ -142,6 +152,9 @@ $ServiceArgs = "--service --data-dir `"$DataDir`" --check-interval $CheckInterva
 if ($Enforce) {
     $ServiceArgs = "$ServiceArgs --enforce"
 }
+if ($EnableSafeSearch) {
+    $ServiceArgs = "$ServiceArgs --enforce-safesearch --youtube-restrict $YouTubeRestrict"
+}
 $ServiceBinPath = "`"$DstService`" $ServiceArgs"
 
 $WatchdogArgs = "--service --data-dir `"$DataDir`" --target-service `"$ServiceName`" --interval $WatchdogIntervalSecs"
@@ -211,13 +224,14 @@ if (-not $DryRun) {
     }
 }
 
-Write-Host "Desktop Guardian Installer (Phase 5)"
+Write-Host "Desktop Guardian Installer (Phase 6)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Source dir:   `"$SourceDir`" [$SourceKind]"
 Write-Host "  Install dir:  `"$InstallDir`""
 Write-Host "  Data dir:     `"$DataDir`""
 Write-Host "  Enforce mode: $Enforce"
 Write-Host "  Safe DNS:     $(if ($EnableSafeDns) { "ENABLED ($SafeDnsProfile - $($SafeDnsServers[$SafeDnsProfile].Label))" } else { 'DISABLED (pass -EnableSafeDns to enable)' })"
+Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceGoogleSafeSearch=1, ForceYouTubeRestrict=$YouTubeRestrict)" } else { 'DISABLED (pass -EnableSafeSearch to enable)' })"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
 

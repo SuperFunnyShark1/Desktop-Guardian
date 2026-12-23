@@ -44,12 +44,19 @@ impl ResponseEnvelope {
 pub enum Request {
     Status,
     AddDomain { domain: String },
+    ImportDomains {
+        domains: Vec<String>,
+        #[serde(default)]
+        max_domains: Option<usize>,
+    },
+    AddKeyword { keyword: String },
     RequestChallenge { action: ProtectedAction },
     VerifyChallenge {
         challenge_id: String,
         response: String,
     },
     RemoveDomain { domain: String, token: String },
+    RemoveKeyword { keyword: String, token: String },
     Pause { minutes: u32, token: String },
     UninstallToken { token: String },
 }
@@ -62,6 +69,8 @@ pub struct ServiceStatus {
     pub paused_until: Option<u64>,
     pub blocked_count: usize,
     pub blocked_domains: Vec<String>,
+    #[serde(default)]
+    pub blocked_keywords: Vec<String>,
     pub config_hmac_valid: bool,
     pub active_stand_down: Option<String>,
     pub data_dir: String,
@@ -71,6 +80,12 @@ pub struct ServiceStatus {
     pub hosts_status: String,
     #[serde(default)]
     pub doh_status: String,
+    #[serde(default)]
+    pub safesearch_status: String,
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub dns_filtering_status: String,
     #[serde(default)]
     pub steam_running: bool,
     #[serde(default)]
@@ -97,6 +112,22 @@ pub enum Response {
     DomainAdded {
         domain: String,
         total_blocked: usize,
+    },
+    DomainsImported {
+        added: usize,
+        duplicates: usize,
+        invalid: usize,
+        capped: usize,
+        total_blocked: usize,
+        warning: Option<String>,
+    },
+    KeywordAdded {
+        keyword: String,
+        total_keywords: usize,
+    },
+    KeywordRemoved {
+        keyword: String,
+        total_keywords: usize,
     },
     ChallengeIssued(ChallengePrompt),
     TokenIssued(IssuedToken),

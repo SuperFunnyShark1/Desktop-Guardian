@@ -3,6 +3,8 @@ pub mod domain;
 pub mod hmac_util;
 pub mod hosts;
 pub mod ipc;
+pub mod keywords;
+pub mod list_import;
 #[cfg(windows)]
 pub mod pipe;
 pub mod schema;

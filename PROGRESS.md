@@ -43,7 +43,7 @@
   - `scripts/install.ps1 -DryRun -EnableSafeDns -SafeDnsProfile Family`
   - `scripts/uninstall.ps1 -DryRun -RemoveManagedHosts -RemoveDoHPolicies -RemoveSafeDns -RemoveData`
 
-### Phase 6 — Steam-Inspired `guard-gui.exe` Dashboard & Service Exit Diagnostics
+### Steam-Inspired `guard-gui.exe` Dashboard & Service Exit Diagnostics
 - Split tray launcher (`crates/tray` -> `guard-tray.exe`) and on-demand dashboard (`crates/gui` -> `guard-gui.exe`, `eframe`/`egui` v0.31 `glow` backend, exits on close).
 - Generated `assets/icon_64.rgba` (16 KB) for a sharp Overview hero cat icon; embedded `assets/app_icon.ico` + `PerMonitorV2` manifest via `crates/gui/build.rs`.
 - Left sidebar views: `Overview`, `Add Domain`, `Blocked Sites`, `Pause`, `Uninstall`, and in-window anti-copy-paste `Challenge` view with live `min_seconds` progress bar.
@@ -51,3 +51,21 @@
 - Added panic hooks, full SCM control event logging, and explicit exit-reason logging to `crates/service/src/main.rs` and `crates/watchdog/src/main.rs`.
 - Updated `Cargo.toml`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `.github/workflows/release.yml`, and `README.md`.
 - Verified: `cargo test --workspace --offline` (all passing), `cargo build --release --workspace --offline` (0 warnings), PowerShell AST + `-DryRun` checks passed. No `-Harden`, `-EnableSafeDns`, or running service changes were executed.
+
+### Phase 6 — Bulk Blocklist Import, SafeSearch/DNS Check & Browser Keyword Watcher
+- **Bulk domain list import (`crates/shared/src/list_import.rs`, `service`, `client`, `gui`)**
+  - Streaming parser supporting plain domain lists and standard `hosts`-format files (strips `#` comments, `0.0.0.0`/`127.0.0.1`/`::`/`::1` prefixes, inline comments, whitespace; normalizes, deduplicates, skips invalid/wildcards).
+  - `ImportDomains` IPC request (no challenge, chunked by `IMPORT_CHUNK_SIZE = 250` under the 64 KB pipe cap), default cap `10,000` total domains, and `Dnscache` slowdown warning recommending `-EnableSafeDns` / NextDNS / Control D for 100k+ lists.
+  - Added `guard-client.exe import-list <path> [--max-domains <n>]` and GUI `Import List...` button (`GetOpenFileNameW`) with progress bar and summary chips on the `Add Domain` page.
+- **DNS resolver check & opt-in SafeSearch policies (`crates/service/src/dns_check.rs`, `crates/service/src/doh_policy.rs`, scripts)**
+  - `dns_check` parses `ipconfig /all` (no window flash) to report CleanBrowsing Adult/Family filtering, mixed DNS (DHCP drift), or unfiltered/DHCP DNS in `status` and the GUI `Overview` DNS Resolver card.
+  - Added opt-in `--enforce-safesearch` / `--youtube-restrict <1|2>` (`-EnableSafeSearch` / `-YouTubeRestrict` in `scripts/install.ps1`) setting Chromium-only `ForceGoogleSafeSearch = 1` and `ForceYouTubeRestrict = 2|1` (Chrome, Edge, Brave, Vivaldi). Explicitly documented that Firefox has no native SafeSearch registry policy.
+  - `scripts/uninstall.ps1 -RemoveDoHPolicies` removes `ForceGoogleSafeSearch` and `ForceYouTubeRestrict` alongside DoH keys.
+- **Browser keyword watcher (`crates/shared/src/keywords.rs`, `crates/tray/src/keyword_watcher.rs`, `gui`, `client`)**
+  - Session 1 watcher polls every ~500 ms **only** when the foreground window belongs to an allowlisted browser (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `firefox.exe`, `opera.exe`), reading the address bar via `IUIAutomation` (with `GetWindowTextW` fallback). **No `WH_KEYBOARD_LL` global keyboard hook.**
+  - HMAC-protected `blocked_keywords` stored in `blocklist.json` (no unremovable hardcoded words); ASCII word-boundary matching; 2.5 s per-HWND cooldown; posts `WM_CLOSE` to matching browser windows only and logs to `%TEMP%\guard-tray.log`.
+  - Added `keywords`, `add-keyword`, `remove-keyword` CLI commands, GUI `Keywords` sidebar page (challenge-gated removal), and challenge-gated `Quit Tray` via `guard-gui.exe --quit-tray` (`WM_DG_AUTHORIZED_QUIT`) when protection is active.
+- **Verification**
+  - `cargo test --workspace --offline`: **43 passed, 0 failed, 1 ignored** (`24` shared, `12` service + `1` ignored, `3` gui, `2` tray, `2` watchdog).
+  - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 670.5 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 399.5 KB, `guard-tray.exe` 602 KB, `guard-gui.exe` 3.94 MB).
+  - PowerShell AST syntax checks passed with zero `&&` operators; `-DryRun` verified for both `scripts/install.ps1` (with `-EnableSafeDns -EnableSafeSearch -YouTubeRestrict 2 -Harden`) and `scripts/uninstall.ps1`. No `-Harden`, `-EnableSafeDns`, `-EnableSafeSearch`, or live service changes were executed.

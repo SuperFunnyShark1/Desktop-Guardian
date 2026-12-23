@@ -153,7 +153,7 @@ function Assert-Administrator {
     }
 }
 
-Write-Host "Desktop Guardian Uninstaller (Phase 5)"
+Write-Host "Desktop Guardian Uninstaller (Phase 6)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
 Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"
@@ -317,15 +317,23 @@ if ($RemoveManagedHosts) {
 if ($RemoveDoHPolicies) {
     $PolicyTargets = @(
         @{ Path = "HKLM:\SOFTWARE\Policies\Google\Chrome"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Google\Chrome"; Name = "ForceGoogleSafeSearch" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Google\Chrome"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "ForceGoogleSafeSearch" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "ForceGoogleSafeSearch" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Vivaldi"; Name = "DnsOverHttpsMode" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Vivaldi"; Name = "ForceGoogleSafeSearch" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Vivaldi"; Name = "ForceYouTubeRestrict" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Enabled" },
         @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Locked" }
     )
     Invoke-Step `
-        -Description "Remove managed browser DoH policy values from HKLM" `
-        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi, Firefox (Enabled, Locked)") `
+        -Description "Remove managed browser DoH and SafeSearch policy values from HKLM" `
+        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave, Vivaldi (DnsOverHttpsMode, ForceGoogleSafeSearch, ForceYouTubeRestrict) and Firefox (Enabled, Locked)") `
         -Action {
             foreach ($item in $PolicyTargets) {
                 if (Test-Path -LiteralPath $item.Path) {

@@ -71,6 +71,39 @@ pub const DOH_POLICIES: &[DohPolicySpec] = &[
     },
 ];
 
+/// Verified Chromium Group Policy registry keys for opt-in SafeSearch and
+/// YouTube Restricted Mode enforcement.
+///
+/// Explicit honesty note: Mozilla Firefox does NOT provide native
+/// `ForceGoogleSafeSearch` or `ForceYouTubeRestrict` enterprise policy keys;
+/// Firefox SafeSearch relies on DNS-level filtering (`-EnableSafeDns`) paired
+/// with Firefox's locked DoH-disable policy above.
+pub fn build_safesearch_policies(youtube_restrict_level: u32) -> Vec<DohPolicySpec> {
+    let yt = if youtube_restrict_level == 1 { 1 } else { 2 };
+    let browsers = [
+        ("Chrome", r"SOFTWARE\Policies\Google\Chrome"),
+        ("Edge", r"SOFTWARE\Policies\Microsoft\Edge"),
+        ("Brave", r"SOFTWARE\Policies\BraveSoftware\Brave"),
+        ("Vivaldi", r"SOFTWARE\Policies\Vivaldi"),
+    ];
+    let mut specs = Vec::with_capacity(browsers.len() * 2);
+    for (browser, subkey) in browsers {
+        specs.push(DohPolicySpec {
+            browser,
+            subkey,
+            value_name: "ForceGoogleSafeSearch",
+            expected: PolicyValue::Dword(1),
+        });
+        specs.push(DohPolicySpec {
+            browser,
+            subkey,
+            value_name: "ForceYouTubeRestrict",
+            expected: PolicyValue::Dword(yt),
+        });
+    }
+    specs
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryHive {
     LocalMachine,
@@ -141,17 +174,23 @@ impl DohSyncReport {
 
 pub struct DohPolicyManager {
     mode: DohMode,
+    enforce_safesearch: bool,
+    youtube_restrict_level: u32,
     last_status: String,
+    last_safesearch_status: String,
 }
 
 impl DohPolicyManager {
     pub fn dry_run() -> Self {
         Self {
             mode: DohMode::DryRun,
+            enforce_safesearch: false,
+            youtube_restrict_level: 2,
             last_status: format!(
                 "dry-run ({} browser DoH policy value(s) configured, not written)",
                 DOH_POLICIES.len()
             ),
+            last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
         }
     }
 
@@ -161,18 +200,40 @@ impl DohPolicyManager {
                 hive: RegistryHive::LocalMachine,
                 key_prefix: String::new(),
             },
+            enforce_safesearch: false,
+            youtube_restrict_level: 2,
             last_status: "pending initial sync".to_string(),
+            last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn live_with_prefix(hive: RegistryHive, key_prefix: impl Into<String>) -> Self {
         Self {
             mode: DohMode::Live {
                 hive,
                 key_prefix: key_prefix.into(),
             },
+            enforce_safesearch: false,
+            youtube_restrict_level: 2,
             last_status: "pending initial sync".to_string(),
+            last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
         }
+    }
+
+    pub fn with_safesearch(mut self, enabled: bool, youtube_restrict_level: u32) -> Self {
+        self.enforce_safesearch = enabled;
+        self.youtube_restrict_level = if youtube_restrict_level == 1 { 1 } else { 2 };
+        if enabled {
+            self.last_safesearch_status = match self.mode {
+                DohMode::DryRun => format!(
+                    "dry-run (Chromium ForceGoogleSafeSearch=1, ForceYouTubeRestrict={}; Firefox uses SafeDNS)",
+                    self.youtube_restrict_level
+                ),
+                DohMode::Live { .. } => "pending initial sync".to_string(),
+            };
+        }
+        self
     }
 
     pub fn mode(&self) -> &DohMode {
@@ -181,6 +242,10 @@ impl DohPolicyManager {
 
     pub fn last_status(&self) -> &str {
         &self.last_status
+    }
+
+    pub fn last_safesearch_status(&self) -> &str {
+        &self.last_safesearch_status
     }
 
     fn full_subkey(key_prefix: &str, subkey: &str) -> String {
@@ -192,7 +257,8 @@ impl DohPolicyManager {
         }
     }
 
-    /// Checks and enforces all configured browser DoH disable policies.
+    /// Checks and enforces all configured browser DoH disable policies (and
+    /// opt-in Chromium SafeSearch / YouTube Restricted Mode policies).
     ///
     /// When `paused` is `true`, enforcement is skipped (existing values are left
     /// intact until the pause expires).
@@ -223,6 +289,41 @@ impl DohPolicyManager {
         };
 
         self.last_status = report.summary();
+
+        if self.enforce_safesearch {
+            let ss_specs = build_safesearch_policies(self.youtube_restrict_level);
+            let ss_report = match &self.mode {
+                DohMode::DryRun => DohSyncReport {
+                    dry_run: true,
+                    paused,
+                    checked: ss_specs.len(),
+                    unchanged: 0,
+                    updated: Vec::new(),
+                    errors: Vec::new(),
+                },
+                DohMode::Live { hive, key_prefix } => {
+                    if paused {
+                        DohSyncReport {
+                            dry_run: false,
+                            paused: true,
+                            checked: 0,
+                            unchanged: 0,
+                            updated: Vec::new(),
+                            errors: Vec::new(),
+                        }
+                    } else {
+                        let mut backend = WinRegBackend;
+                        enforce_specs_with_backend(&mut backend, *hive, key_prefix, &ss_specs)
+                    }
+                }
+            };
+            self.last_safesearch_status = format!(
+                "{} (Chromium only; YT={})",
+                ss_report.summary(),
+                self.youtube_restrict_level
+            );
+        }
+
         report
     }
 
@@ -307,16 +408,17 @@ impl RegistryBackend for WinRegBackend {
     }
 }
 
-fn enforce_with_backend(
+fn enforce_specs_with_backend(
     backend: &mut dyn RegistryBackend,
     hive: RegistryHive,
     key_prefix: &str,
+    specs: &[DohPolicySpec],
 ) -> DohSyncReport {
     let mut unchanged = 0usize;
     let mut updated = Vec::new();
     let mut errors = Vec::new();
 
-    for spec in DOH_POLICIES {
+    for spec in specs {
         let path = DohPolicyManager::full_subkey(key_prefix, spec.subkey);
         let label = format!("{}:{}", spec.browser, spec.value_name);
 
@@ -347,11 +449,19 @@ fn enforce_with_backend(
     DohSyncReport {
         dry_run: false,
         paused: false,
-        checked: DOH_POLICIES.len(),
+        checked: specs.len(),
         unchanged,
         updated,
         errors,
     }
+}
+
+fn enforce_with_backend(
+    backend: &mut dyn RegistryBackend,
+    hive: RegistryHive,
+    key_prefix: &str,
+) -> DohSyncReport {
+    enforce_specs_with_backend(backend, hive, key_prefix, DOH_POLICIES)
 }
 
 fn enforce_live(hive: RegistryHive, key_prefix: &str) -> DohSyncReport {
@@ -732,6 +842,49 @@ mod tests {
         assert!(r3.updated.contains(&"Chrome:DnsOverHttpsMode".to_string()));
         assert!(r3.updated.contains(&"Firefox:Locked".to_string()));
         assert_eq!(r3.unchanged, 4);
+    }
+
+    #[test]
+    fn mock_backend_enforces_safesearch_on_chromium_only() {
+        use std::collections::HashMap;
+
+        struct MockReg {
+            data: HashMap<(String, String), ReadValue>,
+        }
+        impl RegistryBackend for MockReg {
+            fn read_value(&self, _: RegistryHive, subkey: &str, name: &str) -> io::Result<Option<ReadValue>> {
+                Ok(self.data.get(&(subkey.to_string(), name.to_string())).map(|v| match v {
+                    ReadValue::String(s) => ReadValue::String(s.clone()),
+                    ReadValue::Dword(d) => ReadValue::Dword(*d),
+                    ReadValue::Other => ReadValue::Other,
+                }))
+            }
+            fn write_value(&mut self, _: RegistryHive, subkey: &str, name: &str, value: &PolicyValue) -> io::Result<()> {
+                let stored = match value {
+                    PolicyValue::String(s) => ReadValue::String((*s).to_string()),
+                    PolicyValue::Dword(d) => ReadValue::Dword(*d),
+                };
+                self.data.insert((subkey.to_string(), name.to_string()), stored);
+                Ok(())
+            }
+            fn delete_value(&mut self, _: RegistryHive, subkey: &str, name: &str) -> io::Result<bool> {
+                Ok(self.data.remove(&(subkey.to_string(), name.to_string())).is_some())
+            }
+        }
+
+        let mut backend = MockReg { data: HashMap::new() };
+        let specs = build_safesearch_policies(2);
+        let r = enforce_specs_with_backend(&mut backend, RegistryHive::LocalMachine, "", &specs);
+        assert_eq!(r.updated.len(), 8); // 4 Chromium browsers * 2 values each
+        assert!(backend.data.keys().all(|(k, _)| !k.contains("Mozilla")));
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceGoogleSafeSearch".into())),
+            Some(&ReadValue::Dword(1))
+        );
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into())),
+            Some(&ReadValue::Dword(2))
+        );
     }
 
     #[cfg(windows)]

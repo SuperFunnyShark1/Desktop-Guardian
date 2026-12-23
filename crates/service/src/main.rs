@@ -1,3 +1,4 @@
+mod dns_check;
 mod doh_policy;
 mod hosts_manager;
 mod steam_watcher;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dns_check::{detect_active_dns, DnsStatus};
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
 use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
@@ -19,6 +21,8 @@ use shared::ipc::{
     Request, RequestEnvelope, Response, ResponseEnvelope, ServiceStatus, TokenStore,
     DEFAULT_PIPE_NAME, IPC_PROTOCOL_VERSION,
 };
+use shared::keywords::normalize_keyword;
+use shared::list_import::{large_list_warning, DEFAULT_MAX_DOMAINS};
 use shared::pipe::{run_pipe_server, wake_pipe_server};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
@@ -87,6 +91,8 @@ struct ServiceConfig {
     pipe_name: String,
     data_dir: PathBuf,
     enforce: bool,
+    enforce_safesearch: bool,
+    youtube_restrict_level: u32,
     hosts_file: Option<PathBuf>,
     doh_hkcu_prefix: Option<String>,
     flush_dns: bool,
@@ -100,6 +106,8 @@ fn parse_args() -> Result<ServiceConfig, String> {
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut data_dir: Option<PathBuf> = None;
     let mut enforce = false;
+    let mut enforce_safesearch = false;
+    let mut youtube_restrict_level = 2u32;
     let mut hosts_file: Option<PathBuf> = None;
     let mut doh_hkcu_prefix: Option<String> = None;
     let mut flush_dns = true;
@@ -112,6 +120,19 @@ fn parse_args() -> Result<ServiceConfig, String> {
             "--console" => console = true,
             "--service" => service = true,
             "--enforce" => enforce = true,
+            "--enforce-safesearch" => enforce_safesearch = true,
+            "--youtube-restrict" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--youtube-restrict requires 1 (Moderate) or 2 (Strict)".to_string())?;
+                let lvl: u32 = val
+                    .parse()
+                    .map_err(|_| "--youtube-restrict must be 1 or 2".to_string())?;
+                if lvl != 1 && lvl != 2 {
+                    return Err("--youtube-restrict must be 1 (Moderate) or 2 (Strict)".to_string());
+                }
+                youtube_restrict_level = lvl;
+            }
             "--no-flush-dns" => flush_dns = false,
             "--pipe" => {
                 let val = args
@@ -188,6 +209,8 @@ fn parse_args() -> Result<ServiceConfig, String> {
         pipe_name,
         data_dir: resolved_data_dir,
         enforce,
+        enforce_safesearch,
+        youtube_restrict_level,
         hosts_file,
         doh_hkcu_prefix,
         flush_dns,
@@ -206,6 +229,8 @@ fn print_usage() {
     println!("  --pipe <name>               Named Pipe path (default: {DEFAULT_PIPE_NAME})");
     println!("  --data-dir <path>           State/key directory (console: dev-data, service: %ProgramData%\\DesktopGuardian)");
     println!("  --enforce                   Enable live Windows hosts + HKLM DoH policy enforcement");
+    println!("  --enforce-safesearch        Also enforce Chromium ForceGoogleSafeSearch & ForceYouTubeRestrict");
+    println!("  --youtube-restrict <1|2>    YouTube Restricted Mode level (1=Moderate, 2=Strict; default: 2)");
     println!("  --hosts-file <path>         Override hosts target path (enables live hosts patching for that file)");
     println!("  --doh-hkcu-prefix <prefix>  Enable live DoH policy writes under HKCU\\<prefix> (safe testing)");
     println!("  --no-flush-dns              Skip running 'ipconfig /flushdns' after hosts updates");
@@ -223,6 +248,7 @@ struct GuardState {
     tokens: TokenStore,
     hosts: HostsManager,
     doh: DohPolicyManager,
+    dns: DnsStatus,
     steam: SteamWatcher,
     last_integrity_check: Option<u64>,
     check_interval_secs: u64,
@@ -253,7 +279,8 @@ impl GuardState {
             DohPolicyManager::live_hklm()
         } else {
             DohPolicyManager::dry_run()
-        };
+        }
+        .with_safesearch(cfg.enforce_safesearch, cfg.youtube_restrict_level);
 
         Ok(Self {
             is_service: cfg.service,
@@ -265,6 +292,7 @@ impl GuardState {
             tokens: TokenStore::default(),
             hosts,
             doh,
+            dns: DnsStatus::default(),
             steam: SteamWatcher::new(Box::new(LoggingSteamPolicyCheck)),
             last_integrity_check: None,
             check_interval_secs: cfg.check_interval_secs,
@@ -439,6 +467,7 @@ impl GuardState {
         let paused = self.paused_until(now).is_some();
         self.sync_hosts(paused);
         self.sync_doh(paused);
+        self.dns = detect_active_dns();
     }
 
     fn poll_steam(&mut self) {
@@ -487,12 +516,16 @@ impl GuardState {
                     paused_until,
                     blocked_count: self.config.blocked_domains.len(),
                     blocked_domains: self.config.blocked_domains.clone(),
+                    blocked_keywords: self.config.blocked_keywords.clone(),
                     config_hmac_valid: self.config_hmac_valid,
                     active_stand_down: active_sd,
                     data_dir: self.data_dir.display().to_string(),
                     hosts_target: self.hosts.hosts_path().display().to_string(),
                     hosts_status: self.hosts.last_status().to_string(),
                     doh_status: self.doh.last_status().to_string(),
+                    safesearch_status: self.doh.last_safesearch_status().to_string(),
+                    dns_servers: self.dns.servers.clone(),
+                    dns_filtering_status: self.dns.classification.clone(),
                     steam_running: steam_snap.running,
                     steam_pids: steam_snap.pids,
                     steam_policy_status: steam_snap.policy_status,
@@ -525,6 +558,118 @@ impl GuardState {
                     message: e.to_string(),
                 },
             },
+            Request::ImportDomains {
+                domains,
+                max_domains,
+            } => {
+                let cap = max_domains.unwrap_or(DEFAULT_MAX_DOMAINS).max(1);
+                let mut added = 0usize;
+                let mut duplicates = 0usize;
+                let mut invalid = 0usize;
+                let mut capped = 0usize;
+
+                let mut set: std::collections::BTreeSet<String> =
+                    self.config.blocked_domains.iter().cloned().collect();
+                for raw in domains {
+                    match normalize_domain(&raw) {
+                        Ok(canonical) => {
+                            if set.contains(&canonical) {
+                                duplicates += 1;
+                            } else if set.len() >= cap {
+                                capped += 1;
+                            } else {
+                                set.insert(canonical);
+                                added += 1;
+                            }
+                        }
+                        Err(_) => invalid += 1,
+                    }
+                }
+
+                if added > 0 {
+                    self.config.blocked_domains = set.into_iter().collect();
+                    if let Err(e) = self.save_config() {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "io_error".to_string(),
+                            message: format!("failed to persist config: {e}"),
+                        });
+                    }
+                    let paused = self.paused_until(unix_now_secs()).is_some();
+                    log_line(&format!(
+                        "[policy] Imported {added} domain(s) (dups={duplicates}, invalid={invalid}, capped={capped}; total={}).",
+                        self.config.blocked_domains.len()
+                    ));
+                    self.sync_hosts(paused);
+                }
+
+                let warning = large_list_warning(self.config.blocked_domains.len(), cap, capped > 0);
+                Response::DomainsImported {
+                    added,
+                    duplicates,
+                    invalid,
+                    capped,
+                    total_blocked: self.config.blocked_domains.len(),
+                    warning,
+                }
+            }
+            Request::AddKeyword { keyword } => match normalize_keyword(&keyword) {
+                Ok(canonical) => {
+                    if !self.config.blocked_keywords.contains(&canonical) {
+                        self.config.blocked_keywords.push(canonical.clone());
+                        self.config.blocked_keywords.sort();
+                        if let Err(e) = self.save_config() {
+                            return ResponseEnvelope::new(Response::Error {
+                                code: "io_error".to_string(),
+                                message: format!("failed to persist config: {e}"),
+                            });
+                        }
+                    }
+                    log_line(&format!("[policy] Added keyword: {canonical}"));
+                    Response::KeywordAdded {
+                        keyword: canonical,
+                        total_keywords: self.config.blocked_keywords.len(),
+                    }
+                }
+                Err(msg) => Response::Error {
+                    code: "invalid_keyword".to_string(),
+                    message: msg,
+                },
+            },
+            Request::RemoveKeyword { keyword, token } => {
+                let canonical = match normalize_keyword(&keyword) {
+                    Ok(k) => k,
+                    Err(msg) => {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "invalid_keyword".to_string(),
+                            message: msg,
+                        });
+                    }
+                };
+                let action = ProtectedAction::RemoveKeyword {
+                    keyword: canonical.clone(),
+                };
+                if let Err(msg) = self.tokens.consume(&token, &action) {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "unauthorized".to_string(),
+                        message: msg,
+                    });
+                }
+                let before = self.config.blocked_keywords.len();
+                self.config.blocked_keywords.retain(|k| k != &canonical);
+                if self.config.blocked_keywords.len() != before {
+                    if let Err(e) = self.save_config() {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "io_error".to_string(),
+                            message: format!("failed to persist config: {e}"),
+                        });
+                    }
+                }
+                log_line(&format!("[policy] Removed keyword: {canonical}"));
+                Response::KeywordRemoved {
+                    keyword: canonical,
+                    total_keywords: self.config.blocked_keywords.len(),
+                }
+            }
             Request::RequestChallenge { action } => {
                 let normalized_action = match action {
                     ProtectedAction::RemoveDomain { domain } => match normalize_domain(&domain) {
@@ -533,6 +678,15 @@ impl GuardState {
                             return ResponseEnvelope::new(Response::Error {
                                 code: "invalid_domain".to_string(),
                                 message: e.to_string(),
+                            });
+                        }
+                    },
+                    ProtectedAction::RemoveKeyword { keyword } => match normalize_keyword(&keyword) {
+                        Ok(k) => ProtectedAction::RemoveKeyword { keyword: k },
+                        Err(msg) => {
+                            return ResponseEnvelope::new(Response::Error {
+                                code: "invalid_keyword".to_string(),
+                                message: msg,
                             });
                         }
                     },
@@ -546,6 +700,7 @@ impl GuardState {
                         ProtectedAction::Pause { minutes }
                     }
                     ProtectedAction::Uninstall => ProtectedAction::Uninstall,
+                    ProtectedAction::QuitTray => ProtectedAction::QuitTray,
                 };
                 let prompt = self.challenges.issue(normalized_action);
                 Response::ChallengeIssued(prompt)
@@ -1067,6 +1222,7 @@ mod tests {
         let cfg = BlocklistConfig {
             schema_version: SCHEMA_VERSION,
             blocked_domains: vec!["example.com".to_string()],
+            blocked_keywords: Vec::new(),
             paused_until: None,
             updated_at: 1234,
         };

@@ -5,7 +5,7 @@
       "id": "reflection-pause-default",
       "title": "Intentional Pause Reflection",
       "category": "reflection",
-      "actions": ["pause", "remove_domain"],
+      "actions": ["pause", "remove_domain", "remove_keyword", "quit_tray"],
       "case_sensitive": true,
       "normalize_whitespace": true,
       "min_seconds": 10,

@@ -10,9 +10,10 @@ use eframe::egui::{
     self, Color32, CornerRadius, Event, IconData, Key, RichText, ScrollArea, Stroke, TextEdit,
     TextureHandle, TextureOptions, Vec2,
 };
-use ipc_worker::{AddDomainsReport, IpcWorker, WorkerCmd, WorkerEvent};
+use ipc_worker::{AddDomainsReport, BulkImportReport, IpcWorker, WorkerCmd, WorkerEvent};
 use shared::challenge::{ChallengePrompt, ProtectedAction};
 use shared::ipc::{ServiceStatus, DEFAULT_PIPE_NAME};
+use shared::list_import::DEFAULT_MAX_DOMAINS;
 
 const WINDOW_TITLE: &str = "Desktop Guardian";
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\DesktopGuardianGui";
@@ -25,6 +26,7 @@ enum Page {
     Overview,
     AddDomain,
     BlockedSites,
+    Keywords,
     Pause,
     Uninstall,
     Challenge,
@@ -54,9 +56,17 @@ struct GuardGuiApp {
     add_input: String,
     add_busy: bool,
     last_add_report: Option<AddDomainsReport>,
+    import_busy: bool,
+    import_progress: Option<(usize, usize)>,
+    last_import_report: Option<BulkImportReport>,
 
     // Blocked Sites view
     search_query: String,
+
+    // Keywords view
+    keyword_input: String,
+    keyword_busy: bool,
+    keyword_feedback: Option<(String, Color32)>,
 
     // Pause view
     pause_minutes: u32,
@@ -66,6 +76,7 @@ struct GuardGuiApp {
     challenge: Option<ChallengeViewState>,
     challenge_loading: bool,
     challenge_err: Option<String>,
+    quit_tray_mode: bool,
 }
 
 /// Pure helper checking whether a key press is a blocked copy/paste/cut shortcut.
@@ -111,7 +122,7 @@ pub fn format_timer_state(elapsed_secs: f32, min_seconds: u64) -> (f32, u64, boo
 }
 
 impl GuardGuiApp {
-    fn new(cc: &eframe::CreationContext<'_>, pipe_name: String) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, pipe_name: String, start_quit_tray: bool) -> Self {
         theme::apply_steam_theme(&cc.egui_ctx);
 
         let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_64_RGBA);
@@ -124,7 +135,7 @@ impl GuardGuiApp {
         let worker = IpcWorker::spawn(pipe_name, cc.egui_ctx.clone());
         worker.send(WorkerCmd::FetchStatus);
 
-        Self {
+        let mut app = Self {
             worker,
             page: Page::Overview,
             status: None,
@@ -136,13 +147,24 @@ impl GuardGuiApp {
             add_input: String::new(),
             add_busy: false,
             last_add_report: None,
+            import_busy: false,
+            import_progress: None,
+            last_import_report: None,
             search_query: String::new(),
+            keyword_input: String::new(),
+            keyword_busy: false,
+            keyword_feedback: None,
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
             challenge: None,
             challenge_loading: false,
             challenge_err: None,
+            quit_tray_mode: start_quit_tray,
+        };
+        if start_quit_tray {
+            app.start_challenge(ProtectedAction::QuitTray, Page::Overview);
         }
+        app
     }
 
     fn start_challenge(&mut self, action: ProtectedAction, return_page: Page) {
@@ -182,11 +204,33 @@ impl GuardGuiApp {
                     }
                     self.last_add_report = Some(report);
                 }
+                WorkerEvent::BulkImportProgress { sent, total } => {
+                    self.import_progress = Some((sent, total));
+                }
+                WorkerEvent::BulkImportDone(report) => {
+                    self.import_busy = false;
+                    self.import_progress = None;
+                    self.last_import_report = Some(report);
+                }
+                WorkerEvent::KeywordAdded { keyword } => {
+                    self.keyword_busy = false;
+                    self.keyword_input.clear();
+                    self.keyword_feedback = Some((
+                        format!("Added keyword '{keyword}'."),
+                        theme::STATUS_GREEN,
+                    ));
+                }
+                WorkerEvent::KeywordErr(msg) => {
+                    self.keyword_busy = false;
+                    self.keyword_feedback = Some((msg, theme::STATUS_RED));
+                }
                 WorkerEvent::ChallengeReady(prompt) => {
                     let return_page = match &prompt.action {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
                         ProtectedAction::Pause { .. } => Page::Pause,
                         ProtectedAction::Uninstall => Page::Uninstall,
+                        ProtectedAction::QuitTray => Page::Overview,
                     };
                     self.challenge_loading = false;
                     self.challenge_err = None;
@@ -224,8 +268,15 @@ impl GuardGuiApp {
                 } => {
                     let target_page = match action {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
                         ProtectedAction::Pause { .. } => Page::Overview,
                         ProtectedAction::Uninstall => Page::Uninstall,
+                        ProtectedAction::QuitTray => {
+                            #[cfg(windows)]
+                            signal_tray_authorized_quit();
+                            self.quit_tray_mode = false;
+                            Page::Overview
+                        }
                     };
                     self.challenge = None;
                     self.challenge_loading = false;
@@ -281,6 +332,7 @@ impl GuardGuiApp {
             (Page::Overview, "Overview"),
             (Page::AddDomain, "Add Domain"),
             (Page::BlockedSites, "Blocked Sites"),
+            (Page::Keywords, "Keywords"),
             (Page::Pause, "Pause"),
             (Page::Uninstall, "Uninstall"),
         ];
@@ -537,6 +589,28 @@ impl GuardGuiApp {
                 },
                 &st.mode,
             );
+            let dns_ok = st.dns_filtering_status.contains("CleanBrowsing");
+            let dns_mixed = st.dns_filtering_status.contains("Mixed");
+            theme::stat_card(
+                ui,
+                card_w,
+                "DNS Resolver",
+                if dns_ok {
+                    "Filtered"
+                } else if dns_mixed {
+                    "Mixed"
+                } else {
+                    "Unfiltered"
+                },
+                if dns_ok {
+                    theme::STATUS_GREEN
+                } else if dns_mixed {
+                    theme::STATUS_AMBER
+                } else {
+                    theme::TEXT_MUTED
+                },
+                &st.dns_filtering_status,
+            );
         });
 
         ui.add_space(10.0);
@@ -553,6 +627,25 @@ impl GuardGuiApp {
                     .size(12.0)
                     .monospace(),
             );
+            if !st.safesearch_status.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("SafeSearch: {}", st.safesearch_status))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+            }
+            if !st.blocked_keywords.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Keyword watcher: {} active keyword(s) (via guard-tray.exe, no keyboard hook)",
+                        st.blocked_keywords.len()
+                    ))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.5),
+                );
+            }
             if let Some(until) = st.paused_until {
                 ui.add_space(4.0);
                 ui.label(
@@ -585,7 +678,7 @@ impl GuardGuiApp {
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let can_submit = !self.add_busy && !self.add_input.trim().is_empty();
+                let can_submit = !self.add_busy && !self.import_busy && !self.add_input.trim().is_empty();
                 if theme::accent_button(
                     ui,
                     if self.add_busy {
@@ -608,8 +701,88 @@ impl GuardGuiApp {
                         existing,
                     });
                 }
+
+                if ui
+                    .add_enabled(
+                        !self.import_busy && !self.add_busy,
+                        egui::Button::new(if self.import_busy {
+                            "Importing..."
+                        } else {
+                            "Import List..."
+                        })
+                        .min_size(Vec2::new(120.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    #[cfg(windows)]
+                    if let Some(path) = open_list_file_dialog() {
+                        let existing = self
+                            .status
+                            .as_ref()
+                            .map(|s| s.blocked_domains.clone())
+                            .unwrap_or_default();
+                        self.import_busy = true;
+                        self.import_progress = None;
+                        self.last_import_report = None;
+                        self.worker.send(WorkerCmd::ImportListFile {
+                            path,
+                            existing,
+                            max_domains: DEFAULT_MAX_DOMAINS,
+                        });
+                    }
+                }
             });
+            if let Some((sent, total)) = self.import_progress {
+                ui.add_space(6.0);
+                let frac = if total == 0 {
+                    1.0_f32
+                } else {
+                    (sent as f32 / total as f32).clamp(0.0, 1.0)
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(theme::ACCENT_BLUE)
+                        .text(format!("Importing {sent} / {total} domains...")),
+                );
+            }
         });
+
+        if let Some(imp) = &self.last_import_report {
+            ui.add_space(10.0);
+            theme::subtle_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Bulk Import Summary (total blocked: {})",
+                        imp.total_blocked
+                    ))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::chip(ui, &format!("Added: {}", imp.added), theme::STATUS_GREEN);
+                    theme::chip(
+                        ui,
+                        &format!("Duplicates: {}", imp.duplicates),
+                        theme::ACCENT_LIGHT,
+                    );
+                    if imp.invalid > 0 {
+                        theme::chip(ui, &format!("Invalid: {}", imp.invalid), theme::STATUS_AMBER);
+                    }
+                    if imp.capped > 0 {
+                        theme::chip(ui, &format!("Capped: {}", imp.capped), theme::STATUS_RED);
+                    }
+                });
+                if let Some(err) = &imp.error {
+                    ui.add_space(4.0);
+                    theme::chip(ui, &format!("Error: {err}"), theme::STATUS_RED);
+                }
+                if let Some(warn) = &imp.warning {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(warn).color(theme::STATUS_AMBER).size(11.5));
+                }
+            });
+        }
 
         if let Some(rep) = &self.last_add_report {
             ui.add_space(10.0);
@@ -722,6 +895,103 @@ impl GuardGuiApp {
 
         if let Some(domain) = remove_target {
             self.start_challenge(ProtectedAction::RemoveDomain { domain }, Page::BlockedSites);
+        }
+    }
+
+    fn draw_keywords(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Browser Keywords").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "guard-tray.exe polls the active browser address bar every ~500 ms via UI Automation (no global keyboard hook) and closes the window on word-boundary keyword matches. Adding is immediate; removing requires the challenge.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.keyword_input)
+                        .hint_text("Enter keyword or phrase (e.g., decoyword)...")
+                        .desired_width((ui.available_width() - 140.0).max(160.0)),
+                );
+                let can_add = !self.keyword_busy && !self.keyword_input.trim().is_empty();
+                if theme::accent_button(
+                    ui,
+                    if self.keyword_busy {
+                        "Adding..."
+                    } else {
+                        "Add Keyword"
+                    },
+                    can_add,
+                )
+                .clicked()
+                {
+                    self.keyword_busy = true;
+                    self.worker.send(WorkerCmd::AddKeyword {
+                        keyword: self.keyword_input.clone(),
+                    });
+                }
+            });
+            if let Some((msg, color)) = &self.keyword_feedback {
+                ui.add_space(6.0);
+                theme::chip(ui, msg, *color);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        let keywords = self
+            .status
+            .as_ref()
+            .map(|s| s.blocked_keywords.clone())
+            .unwrap_or_default();
+
+        if keywords.is_empty() {
+            theme::subtle_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "No keywords configured yet. Try adding a harmless decoy word first to test browser closing.",
+                    )
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut remove_target: Option<String> = None;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for kw in &keywords {
+                    theme::card_frame()
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(kw)
+                                        .color(theme::TEXT_PRIMARY)
+                                        .size(13.0)
+                                        .monospace(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::danger_button(ui, "Remove").clicked() {
+                                            remove_target = Some(kw.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some(keyword) = remove_target {
+            self.start_challenge(ProtectedAction::RemoveKeyword { keyword }, Page::Keywords);
         }
     }
 
@@ -1071,6 +1341,7 @@ impl eframe::App for GuardGuiApp {
                     Page::Overview => self.draw_overview(ui),
                     Page::AddDomain => self.draw_add_domain(ui),
                     Page::BlockedSites => self.draw_blocked_sites(ui),
+                    Page::Keywords => self.draw_keywords(ui),
                     Page::Pause => self.draw_pause(ui),
                     Page::Uninstall => self.draw_uninstall(ui),
                     Page::Challenge => self.draw_challenge(ctx, ui),
@@ -1129,16 +1400,77 @@ fn launch_elevated_uninstall() -> Result<(), String> {
     Err("Elevated uninstall is only supported on Windows".to_string())
 }
 
-fn parse_pipe_arg() -> String {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--pipe" {
-            if let Some(val) = args.next() {
-                return val;
-            }
+#[cfg(windows)]
+fn open_list_file_dialog() -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> = OsStr::new("Domain / Hosts Lists (*.txt;*.list;hosts)\0*.txt;*.list;hosts\0All Files (*.*)\0*.*\0\0")
+        .encode_wide()
+        .collect();
+    let title: Vec<u16> = OsStr::new("Import Blocklist File")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+}
+
+#[cfg(windows)]
+fn signal_tray_authorized_quit() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+
+    const WM_DG_AUTHORIZED_QUIT: u32 = WM_APP + 3;
+    let cls: Vec<u16> = OsStr::new("DesktopGuardianTrayMsgWnd")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, WM_DG_AUTHORIZED_QUIT, 0, 0);
         }
     }
-    DEFAULT_PIPE_NAME.to_string()
+}
+
+fn parse_cli_args() -> (String, bool) {
+    let mut pipe = DEFAULT_PIPE_NAME.to_string();
+    let mut quit_tray = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--pipe" => {
+                if let Some(val) = args.next() {
+                    pipe = val;
+                }
+            }
+            "--quit-tray" => quit_tray = true,
+            _ => {}
+        }
+    }
+    (pipe, quit_tray)
 }
 
 #[cfg(windows)]
@@ -1181,7 +1513,7 @@ fn main() -> eframe::Result<()> {
         None => return Ok(()),
     };
 
-    let pipe_name = parse_pipe_arg();
+    let (pipe_name, quit_tray) = parse_cli_args();
 
     let icon = IconData {
         rgba: ICON_32_RGBA.to_vec(),
@@ -1203,7 +1535,7 @@ fn main() -> eframe::Result<()> {
     let res = eframe::run_native(
         WINDOW_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(GuardGuiApp::new(cc, pipe_name)))),
+        Box::new(move |cc| Ok(Box::new(GuardGuiApp::new(cc, pipe_name, quit_tray)))),
     );
 
     #[cfg(windows)]

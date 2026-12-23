@@ -1,19 +1,31 @@
-use std::io::{self, BufRead, Write};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
 
 use shared::challenge::ProtectedAction;
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
+use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 
 enum Command {
     Status,
     Add(String),
     Remove(String),
+    ImportList {
+        path: PathBuf,
+        max_domains: usize,
+    },
+    Keywords,
+    AddKeyword(String),
+    RemoveKeyword(String),
     Pause(u32),
     UninstallToken,
 }
 
 fn parse_args() -> Result<(String, Command), String> {
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
+    let mut max_domains = DEFAULT_MAX_DOMAINS;
     let mut positional = Vec::new();
 
     let mut args = std::env::args().skip(1);
@@ -24,6 +36,17 @@ fn parse_args() -> Result<(String, Command), String> {
                     .next()
                     .ok_or_else(|| "--pipe requires a pipe name".to_string())?;
                 pipe_name = val;
+            }
+            "--max-domains" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--max-domains requires a number".to_string())?;
+                max_domains = val
+                    .parse::<usize>()
+                    .map_err(|_| "--max-domains must be a positive integer".to_string())?;
+                if max_domains == 0 {
+                    return Err("--max-domains must be at least 1".to_string());
+                }
             }
             "--help" | "-h" => return Err("USAGE".to_string()),
             other => positional.push(other.to_string()),
@@ -48,6 +71,28 @@ fn parse_args() -> Result<(String, Command), String> {
             }
             Command::Remove(positional[1].clone())
         }
+        "import-list" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client import-list <path> [--max-domains <n>]".to_string());
+            }
+            Command::ImportList {
+                path: PathBuf::from(&positional[1]),
+                max_domains,
+            }
+        }
+        "keywords" => Command::Keywords,
+        "add-keyword" => {
+            if positional.len() < 2 {
+                return Err("usage: guard-client add-keyword <word or phrase>".to_string());
+            }
+            Command::AddKeyword(positional[1..].join(" "))
+        }
+        "remove-keyword" => {
+            if positional.len() < 2 {
+                return Err("usage: guard-client remove-keyword <word or phrase>".to_string());
+            }
+            Command::RemoveKeyword(positional[1..].join(" "))
+        }
         "pause" => {
             if positional.len() != 2 {
                 return Err("usage: guard-client pause <minutes>".to_string());
@@ -70,6 +115,10 @@ fn print_usage() {
     println!("  guard-client [--pipe <name>] status");
     println!("  guard-client [--pipe <name>] add <domain>");
     println!("  guard-client [--pipe <name>] remove <domain>");
+    println!("  guard-client [--pipe <name>] import-list <path> [--max-domains <n>]");
+    println!("  guard-client [--pipe <name>] keywords");
+    println!("  guard-client [--pipe <name>] add-keyword <word or phrase>");
+    println!("  guard-client [--pipe <name>] remove-keyword <word or phrase>");
     println!("  guard-client [--pipe <name>] pause <minutes>");
     println!("  guard-client [--pipe <name>] uninstall-token");
 }
@@ -158,6 +207,7 @@ fn main() {
                 for d in &st.blocked_domains {
                     println!("  - {d}");
                 }
+                println!("Blocked keywords:  {}", st.blocked_keywords.len());
                 println!("Config HMAC valid: {}", st.config_hmac_valid);
                 if let Some(sd) = &st.active_stand_down {
                     println!("Stand-down state:  {sd}");
@@ -165,6 +215,15 @@ fn main() {
                 println!("Hosts target:      {}", st.hosts_target);
                 println!("Hosts status:      {}", st.hosts_status);
                 println!("DoH status:        {}", st.doh_status);
+                if !st.safesearch_status.is_empty() {
+                    println!("SafeSearch status: {}", st.safesearch_status);
+                }
+                if !st.dns_filtering_status.is_empty() {
+                    println!("DNS filtering:     {}", st.dns_filtering_status);
+                }
+                if !st.dns_servers.is_empty() {
+                    println!("DNS servers:       {}", st.dns_servers.join(", "));
+                }
                 if st.steam_running {
                     println!("Steam watcher:     running (pids={:?})", st.steam_pids);
                 } else {
@@ -216,6 +275,135 @@ fn main() {
                 other => Err(format!("unexpected response: {other:?}")),
             })
         }
+        Command::ImportList { path, max_domains } => {
+            let existing: BTreeSet<String> = match call_pipe(&pipe_name, Request::Status) {
+                Ok(Response::Status(st)) => st.blocked_domains.into_iter().collect(),
+                Ok(Response::Error { code, message }) => {
+                    eprintln!("Error: [{code}] {message}");
+                    std::process::exit(1);
+                }
+                Ok(other) => {
+                    eprintln!("Error: unexpected response: {other:?}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
+
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Error: failed to open '{}': {e}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let parsed = match parse_import_stream(BufReader::new(file), &existing, max_domains) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error: failed to parse '{}': {e}", path.display());
+                    std::process::exit(1);
+                }
+            };
+
+            let mut total_added = 0usize;
+            let mut total_dups = parsed.skipped_duplicates;
+            let mut total_invalid = parsed.skipped_invalid;
+            let mut total_capped = parsed.skipped_cap;
+            let mut total_blocked = existing.len();
+            let mut warning = parsed.warning;
+
+            for chunk in parsed.new_domains.chunks(IMPORT_CHUNK_SIZE) {
+                match call_pipe(
+                    &pipe_name,
+                    Request::ImportDomains {
+                        domains: chunk.to_vec(),
+                        max_domains: Some(max_domains),
+                    },
+                ) {
+                    Ok(Response::DomainsImported {
+                        added,
+                        duplicates,
+                        invalid,
+                        capped,
+                        total_blocked: total,
+                        warning: w,
+                    }) => {
+                        total_added += added;
+                        total_dups += duplicates;
+                        total_invalid += invalid;
+                        total_capped += capped;
+                        total_blocked = total;
+                        if w.is_some() {
+                            warning = w;
+                        }
+                    }
+                    Ok(Response::Error { code, message }) => {
+                        eprintln!("Error: [{code}] {message}");
+                        std::process::exit(1);
+                    }
+                    Ok(other) => {
+                        eprintln!("Error: unexpected response: {other:?}");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            println!(
+                "Import complete: added={total_added}, duplicates={total_dups}, invalid={total_invalid}, capped={total_capped}, total_blocked={total_blocked}"
+            );
+            if let Some(w) = warning {
+                println!("Warning: {w}");
+            }
+            Ok(Ok(()))
+        }
+        Command::Keywords => call_pipe(&pipe_name, Request::Status).map(|resp| match resp {
+            Response::Status(st) => {
+                println!("Blocked keywords ({}):", st.blocked_keywords.len());
+                for k in &st.blocked_keywords {
+                    println!("  - {k}");
+                }
+                Ok(())
+            }
+            Response::Error { code, message } => Err(format!("[{code}] {message}")),
+            other => Err(format!("unexpected response: {other:?}")),
+        }),
+        Command::AddKeyword(keyword) => {
+            call_pipe(&pipe_name, Request::AddKeyword { keyword }).map(|resp| match resp {
+                Response::KeywordAdded {
+                    keyword,
+                    total_keywords,
+                } => {
+                    println!("Added keyword '{keyword}'. Total keywords: {total_keywords}");
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::RemoveKeyword(keyword) => obtain_unlock_token(
+            &pipe_name,
+            ProtectedAction::RemoveKeyword {
+                keyword: keyword.clone(),
+            },
+        )
+        .and_then(|token| call_pipe(&pipe_name, Request::RemoveKeyword { keyword, token }))
+        .map(|resp| match resp {
+            Response::KeywordRemoved {
+                keyword,
+                total_keywords,
+            } => {
+                println!("Removed keyword '{keyword}'. Total keywords: {total_keywords}");
+                Ok(())
+            }
+            Response::Error { code, message } => Err(format!("[{code}] {message}")),
+            other => Err(format!("unexpected response: {other:?}")),
+        }),
         Command::Pause(minutes) => obtain_unlock_token(&pipe_name, ProtectedAction::Pause { minutes })
             .and_then(|token| call_pipe(&pipe_name, Request::Pause { minutes, token }))
             .map(|resp| match resp {
