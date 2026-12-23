@@ -20,6 +20,8 @@ pub struct BlocklistConfig {
     pub blocked_keywords: Vec<String>,
     #[serde(default)]
     pub blocked_processes: Vec<String>,
+    #[serde(default)]
+    pub blocked_url_paths: Vec<String>,
     pub paused_until: Option<u64>,
     pub updated_at: u64,
 }
@@ -31,6 +33,10 @@ impl Default for BlocklistConfig {
             blocked_domains: Vec::new(),
             blocked_keywords: Vec::new(),
             blocked_processes: Vec::new(),
+            blocked_url_paths: crate::url_path::STEAM_URL_PATH_PRESET
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             paused_until: None,
             updated_at: unix_now_secs(),
         }

@@ -5,7 +5,7 @@
       "id": "reflection-pause-default",
       "title": "Temporary Test Challenge",
       "category": "reflection",
-      "actions": ["pause", "remove_domain", "remove_keyword", "quit_tray"],
+      "actions": ["pause", "remove_domain", "remove_keyword", "remove_url_path", "quit_tray"],
       "case_sensitive": true,
       "normalize_whitespace": true,
       "min_seconds": 0,

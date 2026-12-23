@@ -85,3 +85,30 @@
   - `cargo test --workspace --offline`: **48 passed, 0 failed, 1 ignored** (`25` shared, `16` service + `1` ignored, `3` gui, `2` tray, `2` watchdog).
   - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 697 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 410 KB, `guard-tray.exe` 608.5 KB, `guard-gui.exe` 3.94 MB).
   - PowerShell AST (zero `&&`) and `-DryRun` checks passed for `-BlockTorPorts`, `-BlockTorInstallers`, and `-RemoveTorFirewallRules`. No `-BlockTorPorts`, `-Harden`, or live service changes were executed.
+
+### Phase 8 — Steam Adult-Only Path Blocking & Store Preferences Lock
+- **Browser URL-path blocklist (`crates/shared/src/url_path.rs`, `crates/service/src/doh_policy.rs`)**
+  - Added HMAC-signed `blocked_url_paths` to `BlocklistConfig` (defaulting fresh configs to `store.steampowered.com/adultonly` and `store.steampowered.com/account/preferences`, keeping `store.steampowered.com` strictly out of `hosts`).
+  - Enforces up to 1,000 numbered `REG_SZ` entries across Chrome, Edge, Brave, Vivaldi (`URLBlocklist`) and Firefox (`WebsiteFilter\Block` in WebExtension `*://<host>/<path>/*` format).
+  - Tracks written slot names in `managed-url-policies.json` so pause and uninstall (`-RemoveDoHPolicies`) remove only Desktop Guardian's entries and preserve unrelated pre-existing admin policies.
+- **Non-destructive Steam foreground guard (`crates/tray/src/keyword_watcher.rs`)**
+  - Watches `steam.exe` / `steamwebhelper.exe` for Adult Only (`Adult Only`, `Solo para adultos`) and Store Preferences (`Store Preferences`, `Preferencias de la tienda`) URLs/titles when not paused.
+  - Sends `WM_APPCOMMAND` / `APPCOMMAND_BROWSER_BACKWARD` (never `TerminateProcess` on Steam). Regular browser allowlist (`gemini.google.com`, `github.com`) remains active.
+- **CLI, GUI & Docs**
+  - Added `guard-client.exe url-block list|add|remove|preset steam` and GUI **URL Paths** sidebar page (add immediate, remove challenge-gated).
+  - Documented why `hosts` cannot block URL paths, Steam's server-side Content Descriptor ID 3 toggle, and **Steam Families** (`Settings -> Family`) in `README.md`.
+- **Verification**
+  - `cargo test --workspace --offline`: **59 passed, 0 failed, 1 ignored** (`29` shared, `18` service + `1` ignored, `7` tray, `3` gui, `2` watchdog).
+  - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 773.5 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 449.5 KB, `guard-tray.exe` 653 KB, `guard-gui.exe` 3.99 MB).
+  - PowerShell AST (zero `&&`) and `-DryRun` checks passed on `scripts/uninstall.ps1 -RemoveDoHPolicies`. No `-Harden` or live Windows service changes were executed.
+
+### Phase 8b — Steam CEF DevTools Watcher (Zero New Dependencies)
+- **`crates/service/src/steam_cef.rs`** — compact stdlib `TcpStream` HTTP/1.1 + RFC 6455 WebSocket client (`500 ms` timeout, loopback-only `127.0.0.1`/`localhost` enforcement).
+  - Creates `.cef-enable-remote-debugging` inside detected Steam install dir when live CEF watching is active (skipped in dry-run, never touches `localconfig.vdf`/credentials/cookies).
+  - Polls `http://127.0.0.1:<port>/json` (default `8080`, `--steam-cef-port`, `--no-steam-cef`, `--enable-steam-cef`, `--steam-dir`) while Steam runs and `!paused`, sending CDP `Page.navigate` -> `https://store.steampowered.com/` for matching `blocked_url_paths` (normalizing scheme, `www.`, trailing slashes, `?l=spanish`).
+  - Logs every redirect to `guard-service.log` and exposes `steam_cef_port`, `steam_cef_reachable`, `steam_cef_status`, and `steam_cef_redirects` in IPC, CLI `status`, and GUI (**Overview** + **URL Paths**).
+- **Scripts & Docs** — added `-SteamCefPort` / `-DisableSteamCef` in `scripts/install.ps1` and `-RemoveSteamDebugFile` (also run with `-RemoveDoHPolicies`) in `scripts/uninstall.ps1`; documented loopback security tradeoff, Steam restart requirement, and optional future `Runtime.evaluate` mode for `/account/preferences` in `README.md`.
+- **Verification**
+  - `cargo test --workspace --offline`: **63 passed, 0 failed, 1 ignored** (`29` shared, `22` service + `1` ignored, `7` tray, `3` gui, `2` watchdog; includes real loopback `TcpListener` mock server test).
+  - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 835 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 455.5 KB, `guard-tray.exe` 658.5 KB, `guard-gui.exe` 4.00 MB).
+  - PowerShell AST (zero `&&`) and `-DryRun` checks passed for `--steam-cef-port 8080` and `-RemoveSteamDebugFile`. No `-Harden` or live Windows service changes were executed.

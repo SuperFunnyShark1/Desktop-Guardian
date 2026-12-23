@@ -27,6 +27,7 @@ enum Page {
     Overview,
     AddDomain,
     BlockedSites,
+    UrlPaths,
     Keywords,
     Pause,
     Uninstall,
@@ -69,6 +70,11 @@ struct GuardGuiApp {
     keyword_input: String,
     keyword_busy: bool,
     keyword_feedback: Option<(String, Color32)>,
+
+    // URL Paths view
+    url_path_input: String,
+    url_path_busy: bool,
+    url_path_feedback: Option<(String, Color32)>,
 
     // Pause view
     pause_minutes: u32,
@@ -157,6 +163,9 @@ impl GuardGuiApp {
             keyword_input: String::new(),
             keyword_busy: false,
             keyword_feedback: None,
+            url_path_input: String::new(),
+            url_path_busy: false,
+            url_path_feedback: None,
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
             challenge: None,
@@ -227,9 +236,19 @@ impl GuardGuiApp {
                     self.keyword_busy = false;
                     self.keyword_feedback = Some((msg, theme::STATUS_RED));
                 }
+                WorkerEvent::UrlPathAdded { message } => {
+                    self.url_path_busy = false;
+                    self.url_path_input.clear();
+                    self.url_path_feedback = Some((message, theme::STATUS_GREEN));
+                }
+                WorkerEvent::UrlPathErr(msg) => {
+                    self.url_path_busy = false;
+                    self.url_path_feedback = Some((msg, theme::STATUS_RED));
+                }
                 WorkerEvent::ChallengeReady(prompt) => {
                     let return_page = match &prompt.action {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::RemoveUrlPath { .. } => Page::UrlPaths,
                         ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
                         ProtectedAction::Pause { .. } => Page::Pause,
                         ProtectedAction::Uninstall => Page::Uninstall,
@@ -271,6 +290,7 @@ impl GuardGuiApp {
                 } => {
                     let target_page = match action {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
+                        ProtectedAction::RemoveUrlPath { .. } => Page::UrlPaths,
                         ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
                         ProtectedAction::Pause { .. } => Page::Overview,
                         ProtectedAction::Uninstall => Page::Uninstall,
@@ -335,6 +355,7 @@ impl GuardGuiApp {
             (Page::Overview, "Overview"),
             (Page::AddDomain, "Add Domain"),
             (Page::BlockedSites, "Blocked Sites"),
+            (Page::UrlPaths, "URL Paths"),
             (Page::Keywords, "Keywords"),
             (Page::Pause, "Pause"),
             (Page::Uninstall, "Uninstall"),
@@ -662,6 +683,26 @@ impl GuardGuiApp {
                 ui.label(
                     RichText::new(format!("SafeSearch: {}", st.safesearch_status))
                         .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+            }
+            if !st.url_policy_status.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("URL paths: {}", st.url_policy_status))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+            }
+            if !st.steam_cef_status.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Steam CEF: {}", st.steam_cef_status))
+                        .color(if st.steam_cef_reachable {
+                            theme::STATUS_GREEN
+                        } else {
+                            theme::TEXT_MUTED
+                        })
                         .size(11.5),
                 );
             }
@@ -1004,6 +1045,133 @@ impl GuardGuiApp {
 
         if let Some(domain) = remove_target {
             self.start_challenge(ProtectedAction::RemoveDomain { domain }, Page::BlockedSites);
+        }
+    }
+
+    fn draw_url_paths(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Blocked URL Paths").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Blocks specific host/path URLs via browser URLBlocklist / Firefox WebsiteFilter policies (keeping the rest of the host reachable, e.g. store.steampowered.com/app/...). Steam foreground pages navigate back safely without killing Steam. Adding is immediate; removing requires the challenge.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.url_path_input)
+                        .hint_text("e.g., store.steampowered.com/adultonly")
+                        .desired_width((ui.available_width() - 280.0).max(150.0)),
+                );
+                let can_add = !self.url_path_busy && !self.url_path_input.trim().is_empty();
+                if theme::accent_button(
+                    ui,
+                    if self.url_path_busy {
+                        "Adding..."
+                    } else {
+                        "Add Path"
+                    },
+                    can_add,
+                )
+                .clicked()
+                {
+                    self.url_path_busy = true;
+                    self.worker.send(WorkerCmd::AddUrlPath {
+                        url_path: self.url_path_input.clone(),
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        !self.url_path_busy,
+                        egui::Button::new("Add Steam Preset").min_size(Vec2::new(130.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.url_path_busy = true;
+                    self.worker.send(WorkerCmd::AddSteamUrlPreset);
+                }
+            });
+            if let Some((msg, color)) = &self.url_path_feedback {
+                ui.add_space(6.0);
+                theme::chip(ui, msg, *color);
+            }
+            if let Some(st) = &self.status {
+                if !st.url_policy_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Policy sync: {}", st.url_policy_status))
+                            .color(theme::TEXT_MUTED)
+                            .size(11.5),
+                    );
+                }
+                if !st.steam_cef_status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("Steam CEF: {}", st.steam_cef_status))
+                            .color(if st.steam_cef_reachable {
+                                theme::STATUS_GREEN
+                            } else {
+                                theme::TEXT_MUTED
+                            })
+                            .size(11.5),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        let paths = self
+            .status
+            .as_ref()
+            .map(|s| s.blocked_url_paths.clone())
+            .unwrap_or_default();
+
+        if paths.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("No URL-path blocks configured. Click 'Add Steam Preset' to block Adult Only & Store Preferences.")
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut remove_target: Option<String> = None;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for path in &paths {
+                    theme::card_frame()
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(path)
+                                        .color(theme::TEXT_PRIMARY)
+                                        .size(13.0)
+                                        .monospace(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::danger_button(ui, "Remove").clicked() {
+                                            remove_target = Some(path.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some(url_path) = remove_target {
+            self.start_challenge(ProtectedAction::RemoveUrlPath { url_path }, Page::UrlPaths);
         }
     }
 
@@ -1450,6 +1618,7 @@ impl eframe::App for GuardGuiApp {
                     Page::Overview => self.draw_overview(ui),
                     Page::AddDomain => self.draw_add_domain(ui),
                     Page::BlockedSites => self.draw_blocked_sites(ui),
+                    Page::UrlPaths => self.draw_url_paths(ui),
                     Page::Keywords => self.draw_keywords(ui),
                     Page::Pause => self.draw_pause(ui),
                     Page::Uninstall => self.draw_uninstall(ui),

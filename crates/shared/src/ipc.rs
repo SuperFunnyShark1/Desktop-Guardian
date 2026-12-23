@@ -50,6 +50,7 @@ pub enum Request {
         max_domains: Option<usize>,
     },
     AddKeyword { keyword: String },
+    AddUrlPath { url_path: String },
     RequestChallenge { action: ProtectedAction },
     VerifyChallenge {
         challenge_id: String,
@@ -57,6 +58,7 @@ pub enum Request {
     },
     RemoveDomain { domain: String, token: String },
     RemoveKeyword { keyword: String, token: String },
+    RemoveUrlPath { url_path: String, token: String },
     Pause { minutes: u32, token: String },
     UninstallToken { token: String },
 }
@@ -71,6 +73,10 @@ pub struct ServiceStatus {
     pub blocked_domains: Vec<String>,
     #[serde(default)]
     pub blocked_keywords: Vec<String>,
+    #[serde(default)]
+    pub blocked_url_paths: Vec<String>,
+    #[serde(default)]
+    pub url_policy_status: String,
     pub config_hmac_valid: bool,
     pub active_stand_down: Option<String>,
     pub data_dir: String,
@@ -92,6 +98,14 @@ pub struct ServiceStatus {
     pub steam_pids: Vec<u32>,
     #[serde(default)]
     pub steam_policy_status: String,
+    #[serde(default)]
+    pub steam_cef_port: u16,
+    #[serde(default)]
+    pub steam_cef_reachable: bool,
+    #[serde(default)]
+    pub steam_cef_status: String,
+    #[serde(default)]
+    pub steam_cef_redirects: u64,
     #[serde(default)]
     pub process_enforcer_status: String,
     #[serde(default)]
@@ -136,6 +150,14 @@ pub enum Response {
     KeywordRemoved {
         keyword: String,
         total_keywords: usize,
+    },
+    UrlPathAdded {
+        url_path: String,
+        total_url_paths: usize,
+    },
+    UrlPathRemoved {
+        url_path: String,
+        total_url_paths: usize,
     },
     ChallengeIssued(ChallengePrompt),
     TokenIssued(IssuedToken),

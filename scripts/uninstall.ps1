@@ -32,6 +32,7 @@ param(
     [switch]$RemoveDoHPolicies,
     [switch]$RemoveSafeDns,
     [switch]$RemoveTorFirewallRules,
+    [switch]$RemoveSteamDebugFile,
     [switch]$RemoveData,
     [switch]$KeepInstallDir,
     [switch]$SkipStandDownCheck,
@@ -164,6 +165,7 @@ Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
 Write-Host "  DoH policies: cleanup=$RemoveDoHPolicies"
 Write-Host "  Safe DNS:     reset=$RemoveSafeDns"
 Write-Host "  Tor firewall: cleanup=$RemoveTorFirewallRules"
+Write-Host "  Steam CEF:    remove_debug_file=$($RemoveSteamDebugFile -or $RemoveDoHPolicies)"
 Write-Host ""
 
 $sdStatus = Test-UninstallStandDown
@@ -336,12 +338,41 @@ if ($RemoveDoHPolicies) {
         @{ Path = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"; Name = "Locked" }
     )
     Invoke-Step `
-        -Description "Remove managed browser DoH, Brave TorDisabled, and SafeSearch policy values from HKLM" `
-        -DisplayCommands @("Remove-ItemProperty for Chrome, Edge, Brave (+TorDisabled), Vivaldi (DnsOverHttpsMode, ForceGoogleSafeSearch, ForceYouTubeRestrict) and Firefox (Enabled, Locked)") `
+        -Description "Remove managed browser DoH, Brave TorDisabled, SafeSearch, and tracked URL-path policy values from HKLM" `
+        -DisplayCommands @(
+            "Remove-ItemProperty for Chrome, Edge, Brave (+TorDisabled), Vivaldi (DnsOverHttpsMode, ForceGoogleSafeSearch, ForceYouTubeRestrict) and Firefox (Enabled, Locked)",
+            "Remove ONLY Desktop Guardian tracked entries from URLBlocklist / WebsiteFilter\Block using managed-url-policies.json (remove subkey only if empty afterward)"
+        ) `
         -Action {
             foreach ($item in $PolicyTargets) {
                 if (Test-Path -LiteralPath $item.Path) {
                     Remove-ItemProperty -LiteralPath $item.Path -Name $item.Name -ErrorAction SilentlyContinue
+                }
+            }
+            $manifestPath = Join-Path $DataDir "managed-url-policies.json"
+            if (Test-Path -LiteralPath $manifestPath) {
+                try {
+                    $manifest = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+                    if ($null -ne $manifest.entries) {
+                        foreach ($prop in $manifest.entries.PSObject.Properties) {
+                            $regPath = "HKLM:\$($prop.Name)"
+                            if (Test-Path -LiteralPath $regPath) {
+                                foreach ($valName in $prop.Value) {
+                                    Remove-ItemProperty -LiteralPath $regPath -Name ([string]$valName) -ErrorAction SilentlyContinue
+                                }
+                                $remaining = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+                                $propCount = if ($null -ne $remaining) {
+                                    ($remaining.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }).Count
+                                } else { 0 }
+                                if ($propCount -eq 0) {
+                                    Remove-Item -LiteralPath $regPath -ErrorAction SilentlyContinue
+                                }
+                            }
+                        }
+                    }
+                    Remove-Item -Force -LiteralPath $manifestPath -ErrorAction SilentlyContinue
+                } catch {
+                    Write-Warning "Could not clean tracked URL-path policies from `"$manifestPath`": $($_.Exception.Message)"
                 }
             }
         }
@@ -375,6 +406,30 @@ if ($RemoveTorFirewallRules) {
         -Action {
             foreach ($name in $TorRuleNames) {
                 Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+            }
+        }
+}
+
+if ($RemoveSteamDebugFile -or $RemoveDoHPolicies) {
+    Invoke-Step `
+        -Description "Remove Steam .cef-enable-remote-debugging marker so the CEF debug port closes on next Steam restart" `
+        -DisplayCommands @("Detect Steam InstallPath (HKLM:\SOFTWARE\WOW6432Node\Valve\Steam or C:\Program Files (x86)\Steam) and remove .cef-enable-remote-debugging") `
+        -Action {
+            $candidates = New-Object System.Collections.Generic.List[string]
+            foreach ($rk in @("HKLM:\SOFTWARE\WOW6432Node\Valve\Steam", "HKLM:\SOFTWARE\Valve\Steam")) {
+                if (Test-Path -LiteralPath $rk) {
+                    $ip = (Get-ItemProperty -LiteralPath $rk -Name "InstallPath" -ErrorAction SilentlyContinue).InstallPath
+                    if (-not [string]::IsNullOrWhiteSpace($ip)) { [void]$candidates.Add($ip) }
+                }
+            }
+            [void]$candidates.Add("C:\Program Files (x86)\Steam")
+            [void]$candidates.Add("C:\Program Files\Steam")
+            foreach ($dir in ($candidates | Select-Object -Unique)) {
+                $marker = Join-Path $dir ".cef-enable-remote-debugging"
+                if (Test-Path -LiteralPath $marker) {
+                    Remove-Item -Force -LiteralPath $marker -ErrorAction SilentlyContinue
+                    Write-Host "         Removed `"$marker`""
+                }
             }
         }
 }

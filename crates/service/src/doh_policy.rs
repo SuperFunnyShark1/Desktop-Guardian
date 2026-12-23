@@ -1,9 +1,226 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use shared::url_path::{
+    normalize_url_path, to_chromium_url_pattern, to_firefox_match_pattern,
+    MAX_URL_BLOCKLIST_ENTRIES,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlListFormat {
+    Chromium,
+    FirefoxWebExtension,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UrlBlocklistTarget {
+    pub browser: &'static str,
+    pub subkey: &'static str,
+    pub format: UrlListFormat,
+}
+
+/// Verified browser URL-path blocklist registry subkeys (all numbered `REG_SZ`
+/// values `1`, `2`, ..., up to 1,000 entries).
+///
+/// Note: verify Vivaldi's `URLBlocklist` support live at `vivaldi://policy`.
+pub const URL_BLOCKLIST_TARGETS: &[UrlBlocklistTarget] = &[
+    UrlBlocklistTarget {
+        browser: "Chrome",
+        subkey: r"SOFTWARE\Policies\Google\Chrome\URLBlocklist",
+        format: UrlListFormat::Chromium,
+    },
+    UrlBlocklistTarget {
+        browser: "Edge",
+        subkey: r"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist",
+        format: UrlListFormat::Chromium,
+    },
+    UrlBlocklistTarget {
+        browser: "Brave",
+        subkey: r"SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist",
+        format: UrlListFormat::Chromium,
+    },
+    UrlBlocklistTarget {
+        browser: "Vivaldi",
+        subkey: r"SOFTWARE\Policies\Vivaldi\URLBlocklist",
+        format: UrlListFormat::Chromium,
+    },
+    UrlBlocklistTarget {
+        browser: "Firefox",
+        subkey: r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block",
+        format: UrlListFormat::FirefoxWebExtension,
+    },
+];
+
+/// Tracks ONLY the registry value names written by Desktop Guardian under each
+/// `URLBlocklist` / `WebsiteFilter\Block` subkey so pause and uninstall never
+/// touch unrelated pre-existing admin policies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedUrlManifest {
+    pub schema_version: u32,
+    pub entries: BTreeMap<String, Vec<String>>,
+}
+
+impl ManagedUrlManifest {
+    pub fn load(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+                return parsed;
+            }
+        }
+        Self {
+            schema_version: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        crate::hosts_manager::write_atomic(path, json.as_bytes())
+    }
+}
+
+fn sync_url_blocklist_with_backend(
+    backend: &mut dyn RegistryBackend,
+    hive: RegistryHive,
+    key_prefix: &str,
+    blocked_paths: &[String],
+    manifest: &mut ManagedUrlManifest,
+    paused: bool,
+) -> (usize, usize, Vec<String>) {
+    let mut updated = 0usize;
+    let mut removed = 0usize;
+    let mut errors = Vec::new();
+
+    // Canonicalize, deduplicate, and cap at 1,000 entries.
+    let mut canonical: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in blocked_paths {
+        if let Ok(norm) = normalize_url_path(raw) {
+            if seen.insert(norm.clone()) {
+                canonical.push(norm);
+                if canonical.len() >= MAX_URL_BLOCKLIST_ENTRIES {
+                    break;
+                }
+            }
+        }
+    }
+
+    manifest.schema_version = 1;
+
+    for target in URL_BLOCKLIST_TARGETS {
+        let full_key = DohPolicyManager::full_subkey(key_prefix, target.subkey);
+        let prev_managed: HashSet<String> = manifest
+            .entries
+            .get(target.subkey)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+        if paused {
+            for val_name in &prev_managed {
+                match backend.delete_value(hive, &full_key, val_name) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("{}:{val_name} delete failed: {e}", target.browser)),
+                }
+            }
+            manifest.entries.remove(target.subkey);
+            continue;
+        }
+
+        let desired_patterns: Vec<String> = canonical
+            .iter()
+            .map(|c| match target.format {
+                UrlListFormat::Chromium => to_chromium_url_pattern(c),
+                UrlListFormat::FirefoxWebExtension => to_firefox_match_pattern(c),
+            })
+            .collect();
+
+        let existing = match backend.enum_values(hive, &full_key) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{} enum failed: {e}", target.browser));
+                continue;
+            }
+        };
+
+        // Separate unrelated admin entries (MUST NOT touch) from our managed entries.
+        let mut occupied_unrelated: HashSet<String> = HashSet::new();
+        let mut current_managed: BTreeMap<String, String> = BTreeMap::new();
+        for (name, val) in existing {
+            if prev_managed.contains(&name) {
+                current_managed.insert(name, val);
+            } else {
+                occupied_unrelated.insert(name);
+            }
+        }
+
+        let desired_set: HashSet<&str> = desired_patterns.iter().map(String::as_str).collect();
+        let mut kept_managed: BTreeMap<String, String> = BTreeMap::new();
+        let mut already_present: HashSet<String> = HashSet::new();
+
+        for (name, val) in current_managed {
+            if desired_set.contains(val.as_str()) && !already_present.contains(&val) {
+                already_present.insert(val.clone());
+                kept_managed.insert(name, val);
+            } else {
+                match backend.delete_value(hive, &full_key, &name) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("{}:{name} delete failed: {e}", target.browser)),
+                }
+            }
+        }
+
+        let mut next_slot: usize = 1;
+        for pattern in &desired_patterns {
+            if already_present.contains(pattern) {
+                continue;
+            }
+            while next_slot <= MAX_URL_BLOCKLIST_ENTRIES {
+                let candidate = next_slot.to_string();
+                next_slot += 1;
+                if occupied_unrelated.contains(&candidate) || kept_managed.contains_key(&candidate) {
+                    continue;
+                }
+                match backend.write_value(
+                    hive,
+                    &full_key,
+                    &candidate,
+                    &PolicyValue::StringOwned(pattern.clone()),
+                ) {
+                    Ok(()) => {
+                        updated += 1;
+                        kept_managed.insert(candidate, pattern.clone());
+                        already_present.insert(pattern.clone());
+                    }
+                    Err(e) => errors.push(format!("{}:{candidate} write failed: {e}", target.browser)),
+                }
+                break;
+            }
+        }
+
+        if kept_managed.is_empty() {
+            manifest.entries.remove(target.subkey);
+        } else {
+            let names: Vec<String> = kept_managed.into_keys().collect();
+            manifest.entries.insert(target.subkey.to_string(), names);
+        }
+    }
+
+    (updated, removed, errors)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyValue {
     String(&'static str),
+    StringOwned(String),
     Dword(u32),
 }
 
@@ -11,6 +228,7 @@ impl fmt::Display for PolicyValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::String(s) => write!(f, "REG_SZ(\"{s}\")"),
+            Self::StringOwned(s) => write!(f, "REG_SZ(\"{s}\")"),
             Self::Dword(v) => write!(f, "REG_DWORD({v})"),
         }
     }
@@ -204,6 +422,7 @@ pub struct DohPolicyManager {
     youtube_restrict_level: Option<u32>,
     last_status: String,
     last_safesearch_status: String,
+    last_url_policy_status: String,
 }
 
 impl DohPolicyManager {
@@ -217,6 +436,7 @@ impl DohPolicyManager {
                 DOH_POLICIES.len()
             ),
             last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
+            last_url_policy_status: "dry-run (URLBlocklist / WebsiteFilter not written)".to_string(),
         }
     }
 
@@ -230,6 +450,7 @@ impl DohPolicyManager {
             youtube_restrict_level: None,
             last_status: "pending initial sync".to_string(),
             last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
+            last_url_policy_status: "pending initial sync".to_string(),
         }
     }
 
@@ -244,6 +465,7 @@ impl DohPolicyManager {
             youtube_restrict_level: None,
             last_status: "pending initial sync".to_string(),
             last_safesearch_status: "disabled (pass --enforce-safesearch to enable)".to_string(),
+            last_url_policy_status: "pending initial sync".to_string(),
         }
     }
 
@@ -275,6 +497,64 @@ impl DohPolicyManager {
 
     pub fn last_safesearch_status(&self) -> &str {
         &self.last_safesearch_status
+    }
+
+    pub fn last_url_policy_status(&self) -> &str {
+        &self.last_url_policy_status
+    }
+
+    pub fn sync_url_blocklist(
+        &mut self,
+        blocked_paths: &[String],
+        paused: bool,
+        manifest_path: &Path,
+    ) -> (usize, usize, Vec<String>) {
+        match &self.mode {
+            DohMode::DryRun => {
+                self.last_url_policy_status = format!(
+                    "dry-run ({} URL-path rule(s), not written; verify Vivaldi at vivaldi://policy)",
+                    blocked_paths.len()
+                );
+                (0, 0, Vec::new())
+            }
+            DohMode::Live { hive, key_prefix } => {
+                let mut manifest = ManagedUrlManifest::load(manifest_path);
+                let mut backend = WinRegBackend;
+                let (updated, removed, errors) = sync_url_blocklist_with_backend(
+                    &mut backend,
+                    *hive,
+                    key_prefix,
+                    blocked_paths,
+                    &mut manifest,
+                    paused,
+                );
+                if let Err(e) = manifest.save(manifest_path) {
+                    self.last_url_policy_status = format!("manifest save error: {e}");
+                } else if paused {
+                    self.last_url_policy_status = format!(
+                        "paused (cleared {removed} managed value(s); unrelated policies untouched)"
+                    );
+                } else if !errors.is_empty() {
+                    self.last_url_policy_status = format!(
+                        "errors ({} error(s), {} updated, {} removed)",
+                        errors.len(),
+                        updated,
+                        removed
+                    );
+                } else if updated > 0 || removed > 0 {
+                    self.last_url_policy_status = format!(
+                        "updated ({} rule(s), +{updated}/-{removed}; verify Vivaldi at vivaldi://policy)",
+                        blocked_paths.len()
+                    );
+                } else {
+                    self.last_url_policy_status = format!(
+                        "in-sync ({} rule(s); verify Vivaldi at vivaldi://policy)",
+                        blocked_paths.len()
+                    );
+                }
+                (updated, removed, errors)
+            }
+        }
     }
 
     fn full_subkey(key_prefix: &str, subkey: &str) -> String {
@@ -416,6 +696,11 @@ trait RegistryBackend {
         subkey: &str,
         value_name: &str,
     ) -> io::Result<bool>;
+    fn enum_values(
+        &self,
+        hive: RegistryHive,
+        subkey: &str,
+    ) -> io::Result<Vec<(String, String)>>;
 }
 
 struct WinRegBackend;
@@ -448,6 +733,14 @@ impl RegistryBackend for WinRegBackend {
     ) -> io::Result<bool> {
         reg::delete_value(hive, subkey, value_name)
     }
+
+    fn enum_values(
+        &self,
+        hive: RegistryHive,
+        subkey: &str,
+    ) -> io::Result<Vec<(String, String)>> {
+        reg::enum_values(hive, subkey)
+    }
 }
 
 fn enforce_specs_with_backend(
@@ -467,6 +760,7 @@ fn enforce_specs_with_backend(
         let matches = match backend.read_value(hive, &path, spec.value_name) {
             Ok(Some(existing)) => match (&existing, &spec.expected) {
                 (ReadValue::String(cur), PolicyValue::String(exp)) => cur == exp,
+                (ReadValue::String(cur), PolicyValue::StringOwned(exp)) => cur == exp,
                 (ReadValue::Dword(cur), PolicyValue::Dword(exp)) => cur == exp,
                 _ => false,
             },
@@ -669,6 +963,20 @@ mod reg {
                     )
                 }
             }
+            PolicyValue::StringOwned(s) => {
+                let wide = to_wide_null(s);
+                let bytes_len = (wide.len() * std::mem::size_of::<u16>()) as u32;
+                unsafe {
+                    RegSetValueExW(
+                        guard.0,
+                        name_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide.as_ptr() as *const u8,
+                        bytes_len,
+                    )
+                }
+            }
             PolicyValue::Dword(v) => {
                 let bytes = v.to_le_bytes();
                 unsafe {
@@ -722,6 +1030,66 @@ mod reg {
         Ok(true)
     }
 
+    pub fn enum_values(hive: RegistryHive, subkey: &str) -> io::Result<Vec<(String, String)>> {
+        use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+        use windows_sys::Win32::System::Registry::RegEnumValueW;
+
+        let subkey_w = to_wide_null(subkey);
+        let mut hkey: HKEY = ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                hive_handle(hive),
+                subkey_w.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let guard = RegKeyGuard(hkey);
+
+        let mut results = Vec::new();
+        let mut index: u32 = 0;
+        loop {
+            let mut name_buf = vec![0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type: u32 = 0;
+            let mut data_buf = vec![0u8; 2048];
+            let mut data_len = data_buf.len() as u32;
+            let st = unsafe {
+                RegEnumValueW(
+                    guard.0,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if st == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if st == ERROR_SUCCESS && val_type == REG_SZ {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let u16s: Vec<u16> = data_buf[..data_len as usize]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&ch| ch != 0)
+                    .collect();
+                results.push((name, String::from_utf16_lossy(&u16s)));
+            }
+            index += 1;
+        }
+        Ok(results)
+    }
+
     #[cfg(test)]
     pub fn delete_tree(hive: RegistryHive, subkey: &str) {
         use windows_sys::Win32::System::Registry::RegDeleteTreeW;
@@ -757,6 +1125,10 @@ mod reg {
             io::ErrorKind::Unsupported,
             "registry policies are only supported on Windows",
         ))
+    }
+
+    pub fn enum_values(_: RegistryHive, _: &str) -> io::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 }
 
@@ -809,6 +1181,7 @@ mod tests {
             ) -> io::Result<()> {
                 let stored = match value {
                     PolicyValue::String(s) => ReadValue::String((*s).to_string()),
+                    PolicyValue::StringOwned(s) => ReadValue::String(s.clone()),
                     PolicyValue::Dword(d) => ReadValue::Dword(*d),
                 };
                 self.data
@@ -826,6 +1199,17 @@ mod tests {
                     .data
                     .remove(&(subkey.to_string(), value_name.to_string()))
                     .is_some())
+            }
+
+            fn enum_values(&self, _hive: RegistryHive, subkey: &str) -> io::Result<Vec<(String, String)>> {
+                Ok(self
+                    .data
+                    .iter()
+                    .filter_map(|((k, n), v)| match v {
+                        ReadValue::String(s) if k == subkey => Some((n.clone(), s.clone())),
+                        _ => None,
+                    })
+                    .collect())
             }
         }
 
@@ -913,6 +1297,7 @@ mod tests {
             fn write_value(&mut self, _: RegistryHive, subkey: &str, name: &str, value: &PolicyValue) -> io::Result<()> {
                 let stored = match value {
                     PolicyValue::String(s) => ReadValue::String((*s).to_string()),
+                    PolicyValue::StringOwned(s) => ReadValue::String(s.clone()),
                     PolicyValue::Dword(d) => ReadValue::Dword(*d),
                 };
                 self.data.insert((subkey.to_string(), name.to_string()), stored);
@@ -920,6 +1305,16 @@ mod tests {
             }
             fn delete_value(&mut self, _: RegistryHive, subkey: &str, name: &str) -> io::Result<bool> {
                 Ok(self.data.remove(&(subkey.to_string(), name.to_string())).is_some())
+            }
+            fn enum_values(&self, _: RegistryHive, subkey: &str) -> io::Result<Vec<(String, String)>> {
+                Ok(self
+                    .data
+                    .iter()
+                    .filter_map(|((k, n), v)| match v {
+                        ReadValue::String(s) if k == subkey => Some((n.clone(), s.clone())),
+                        _ => None,
+                    })
+                    .collect())
             }
         }
 
@@ -955,6 +1350,120 @@ mod tests {
             backend2.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "ForceYouTubeRestrict".into())),
             Some(&ReadValue::Dword(2))
         );
+    }
+
+    #[test]
+    fn mock_url_blocklist_enforces_preserves_unrelated_pauses_and_caps_at_1000() {
+        use std::collections::HashMap;
+
+        struct MockReg {
+            data: HashMap<(String, String), ReadValue>,
+        }
+        impl RegistryBackend for MockReg {
+            fn read_value(&self, _: RegistryHive, subkey: &str, name: &str) -> io::Result<Option<ReadValue>> {
+                Ok(self.data.get(&(subkey.to_string(), name.to_string())).map(|v| match v {
+                    ReadValue::String(s) => ReadValue::String(s.clone()),
+                    ReadValue::Dword(d) => ReadValue::Dword(*d),
+                    ReadValue::Other => ReadValue::Other,
+                }))
+            }
+            fn write_value(&mut self, _: RegistryHive, subkey: &str, name: &str, value: &PolicyValue) -> io::Result<()> {
+                let stored = match value {
+                    PolicyValue::String(s) => ReadValue::String((*s).to_string()),
+                    PolicyValue::StringOwned(s) => ReadValue::String(s.clone()),
+                    PolicyValue::Dword(d) => ReadValue::Dword(*d),
+                };
+                self.data.insert((subkey.to_string(), name.to_string()), stored);
+                Ok(())
+            }
+            fn delete_value(&mut self, _: RegistryHive, subkey: &str, name: &str) -> io::Result<bool> {
+                Ok(self.data.remove(&(subkey.to_string(), name.to_string())).is_some())
+            }
+            fn enum_values(&self, _: RegistryHive, subkey: &str) -> io::Result<Vec<(String, String)>> {
+                Ok(self
+                    .data
+                    .iter()
+                    .filter_map(|((k, n), v)| match v {
+                        ReadValue::String(s) if k == subkey => Some((n.clone(), s.clone())),
+                        _ => None,
+                    })
+                    .collect())
+            }
+        }
+
+        let mut backend = MockReg { data: HashMap::new() };
+        // Pre-existing unrelated admin policy at slot "1" in Chrome
+        backend.data.insert(
+            (r"SOFTWARE\Policies\Google\Chrome\URLBlocklist".into(), "1".into()),
+            ReadValue::String("admin-blocked.example".into()),
+        );
+
+        let mut manifest = ManagedUrlManifest::default();
+        let rules = vec![
+            "store.steampowered.com/adultonly".to_string(),
+            "store.steampowered.com/account/preferences".to_string(),
+        ];
+        let (upd, rem, errs) = sync_url_blocklist_with_backend(
+            &mut backend,
+            RegistryHive::LocalMachine,
+            "",
+            &rules,
+            &mut manifest,
+            false,
+        );
+        assert!(errs.is_empty());
+        assert_eq!(upd, 10); // 5 browsers * 2 entries
+        assert_eq!(rem, 0);
+
+        // Unrelated admin policy preserved at Chrome slot 1; ours placed at 2 and 3
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Google\Chrome\URLBlocklist".into(), "1".into())),
+            Some(&ReadValue::String("admin-blocked.example".into()))
+        );
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Google\Chrome\URLBlocklist".into(), "2".into())),
+            Some(&ReadValue::String("store.steampowered.com/adultonly".into()))
+        );
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block".into(), "1".into())),
+            Some(&ReadValue::String("*://store.steampowered.com/adultonly/*".into()))
+        );
+
+        // Pause clears ONLY our managed entries, leaving unrelated slot 1 intact
+        let (_, rem_pause, errs_pause) = sync_url_blocklist_with_backend(
+            &mut backend,
+            RegistryHive::LocalMachine,
+            "",
+            &rules,
+            &mut manifest,
+            true,
+        );
+        assert!(errs_pause.is_empty());
+        assert_eq!(rem_pause, 10);
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Google\Chrome\URLBlocklist".into(), "1".into())),
+            Some(&ReadValue::String("admin-blocked.example".into()))
+        );
+        assert!(!backend
+            .data
+            .contains_key(&(r"SOFTWARE\Policies\Google\Chrome\URLBlocklist".into(), "2".into())));
+
+        // 1,000-entry cap test
+        let many: Vec<String> = (0..1050)
+            .map(|i| format!("example.org/path{i}"))
+            .collect();
+        let mut cap_backend = MockReg { data: HashMap::new() };
+        let mut cap_manifest = ManagedUrlManifest::default();
+        let (cap_upd, _, cap_errs) = sync_url_blocklist_with_backend(
+            &mut cap_backend,
+            RegistryHive::LocalMachine,
+            "",
+            &many,
+            &mut cap_manifest,
+            false,
+        );
+        assert!(cap_errs.is_empty());
+        assert_eq!(cap_upd, 5 * MAX_URL_BLOCKLIST_ENTRIES);
     }
 
     #[cfg(windows)]

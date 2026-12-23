@@ -67,6 +67,8 @@ param(
     [int]$YouTubeRestrict = 0,
     [switch]$BlockTorPorts,
     [switch]$BlockTorInstallers,
+    [int]$SteamCefPort = 8080,
+    [switch]$DisableSteamCef,
     [switch]$Harden,
     [switch]$DryRun
 )
@@ -178,6 +180,11 @@ if ($EnableSafeSearch) {
 if ($BlockTorInstallers) {
     $ServiceArgs = "$ServiceArgs --block-tor-installers"
 }
+if ($DisableSteamCef) {
+    $ServiceArgs = "$ServiceArgs --no-steam-cef"
+} else {
+    $ServiceArgs = "$ServiceArgs --steam-cef-port $SteamCefPort"
+}
 $ServiceBinPath = "`"$DstService`" $ServiceArgs"
 
 $WatchdogArgs = "--service --data-dir `"$DataDir`" --target-service `"$ServiceName`" --interval $WatchdogIntervalSecs"
@@ -257,6 +264,7 @@ Write-Host "  Safe DNS:     $(if ($EnableSafeDns) { "ENABLED ($SafeDnsProfile - 
 Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceGoogleSafeSearch=1, YT=$(if ($EffectiveYouTubeRestrict -eq 0) { 'OFF' } else { $EffectiveYouTubeRestrict }))" } else { 'DISABLED (pass -EnableSafeSearch to enable)' })"
 Write-Host "  Tor ports:    $(if ($BlockTorPorts) { 'ENABLED (outbound TCP 9001, 9030 blocked)' } else { 'DISABLED (pass -BlockTorPorts to enable)' })"
 Write-Host "  Tor install:  $(if ($BlockTorInstallers) { 'ENABLED (--block-tor-installers)' } else { 'DISABLED (pass -BlockTorInstallers to enable)' })"
+Write-Host "  Steam CEF:    $(if ($DisableSteamCef) { 'DISABLED (--no-steam-cef)' } else { "ENABLED (loopback port $SteamCefPort; restart Steam after install)" })"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
 

@@ -11,6 +11,7 @@ use shared::domain::{normalize_domain, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
+use shared::url_path::STEAM_URL_PATH_PRESET;
 
 #[derive(Debug, Clone)]
 pub struct AddDomainsReport {
@@ -50,6 +51,10 @@ pub enum WorkerCmd {
     AddKeyword {
         keyword: String,
     },
+    AddUrlPath {
+        url_path: String,
+    },
+    AddSteamUrlPreset,
     RequestChallenge {
         action: ProtectedAction,
     },
@@ -77,6 +82,10 @@ pub enum WorkerEvent {
         keyword: String,
     },
     KeywordErr(String),
+    UrlPathAdded {
+        message: String,
+    },
+    UrlPathErr(String),
     ChallengeReady(ChallengePrompt),
     ChallengeRequestErr(String),
     ChallengeWait {
@@ -407,6 +416,57 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                 Err((msg, _)) => vec![WorkerEvent::KeywordErr(msg)],
             }
         }
+        WorkerCmd::AddUrlPath { url_path } => {
+            match call_pipe(pipe, Request::AddUrlPath { url_path }) {
+                Ok(Response::UrlPathAdded { url_path, .. }) => vec![
+                    WorkerEvent::UrlPathAdded {
+                        message: format!("Added URL path '{url_path}'."),
+                    },
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::UrlPathErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::UrlPathErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::UrlPathErr(msg)],
+            }
+        }
+        WorkerCmd::AddSteamUrlPreset => {
+            let mut count = 0usize;
+            for entry in STEAM_URL_PATH_PRESET {
+                match call_pipe(
+                    pipe,
+                    Request::AddUrlPath {
+                        url_path: (*entry).to_string(),
+                    },
+                ) {
+                    Ok(Response::UrlPathAdded { .. }) => count += 1,
+                    Ok(Response::Error { code, message }) => {
+                        return vec![
+                            WorkerEvent::UrlPathErr(format!("[{code}] {message}")),
+                            fetch_status_event(pipe),
+                        ];
+                    }
+                    Ok(other) => {
+                        return vec![
+                            WorkerEvent::UrlPathErr(format!("Unexpected response: {other:?}")),
+                            fetch_status_event(pipe),
+                        ];
+                    }
+                    Err((msg, _)) => {
+                        return vec![WorkerEvent::UrlPathErr(msg), fetch_status_event(pipe)];
+                    }
+                }
+            }
+            vec![
+                WorkerEvent::UrlPathAdded {
+                    message: format!("Applied Steam preset ({count} URL path(s))."),
+                },
+                fetch_status_event(pipe),
+            ]
+        }
         WorkerCmd::AddDomains { raw, existing } => {
             let (to_add, already_blocked, rejected) = classify_domain_entries(&raw, &existing);
             let mut added = Vec::new();
@@ -493,6 +553,10 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     keyword: keyword.clone(),
                     token,
                 },
+                ProtectedAction::RemoveUrlPath { url_path } => Request::RemoveUrlPath {
+                    url_path: url_path.clone(),
+                    token,
+                },
                 ProtectedAction::Pause { minutes } => Request::Pause {
                     minutes: *minutes,
                     token,
@@ -523,6 +587,19 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     WorkerEvent::ActionSucceeded {
                         action,
                         message: format!("Removed keyword '{keyword}'. Total keywords: {total_keywords}."),
+                        stand_down_file: None,
+                    },
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::UrlPathRemoved {
+                    url_path,
+                    total_url_paths,
+                }) => vec![
+                    WorkerEvent::ActionSucceeded {
+                        action,
+                        message: format!(
+                            "Removed URL path '{url_path}'. Total URL paths: {total_url_paths}."
+                        ),
                         stand_down_file: None,
                     },
                     fetch_status_event(pipe),

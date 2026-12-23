@@ -134,6 +134,32 @@ To safely test live process termination in `--console` mode without installing T
 .\target\release\guard-service.exe --console --test-block-process dg_decoy_test.exe
 ```
 
+### Steam Adult-Only Path Blocking & Store Preferences Lock
+
+Windows `hosts` operates at DNS hostname level only and **cannot** block a URL path like `/adultonly/` without blocking the entire `store.steampowered.com` site (breaking game pages, updates, and library browsing).
+
+Desktop Guardian solves this in two layers without ever adding `store.steampowered.com` to `hosts`, inventing fake `localconfig.vdf` keys, or asking for Steam credentials/cookies:
+
+1. **Browser URL-path policies (`URLBlocklist` / `WebsiteFilter\Block`):** HMAC-protected `blocked_url_paths` (capped at `1,000` numbered `REG_SZ` entries per browser) enforces:
+   - Chrome / Edge / Brave / Vivaldi: `HKLM\SOFTWARE\Policies\<Browser>\URLBlocklist` (verify Vivaldi support live at **`vivaldi://policy`**).
+   - Firefox: `HKLM\SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` using WebExtension match patterns (`*://store.steampowered.com/adultonly/*`).
+   - Desktop Guardian records the exact slot names it wrote in `managed-url-policies.json` so **pause** and **uninstall** never touch unrelated pre-existing admin policies.
+2. **Steam CEF DevTools watcher (`guard-service.exe`, loopback port `8080`):** Because `steamwebhelper.exe` only exposes `MainWindowTitle = "Steam"`, `guard-service.exe` places `.cef-enable-remote-debugging` in Steam's install directory (skipped in dry-run; disable with `--no-steam-cef` / `-DisableSteamCef`). Once Steam is restarted, `guard-service.exe` polls `http://127.0.0.1:8080/json` (500 ms timeout) only while Steam runs and protection is not paused. Matching `blocked_url_paths` (normalizing scheme, `www.`, trailing slashes, and `?l=spanish`) receive a loopback-only CDP `Page.navigate` redirecting immediately to `https://store.steampowered.com/` — `steam.exe` is **never** terminated.
+   - *Security note:* `.cef-enable-remote-debugging` exposes Steam's embedded browser CDP port on `127.0.0.1:8080` while Steam runs. Remove it cleanly on uninstall with `scripts/uninstall.ps1 -RemoveSteamDebugFile` (also done by `-RemoveDoHPolicies`).
+   - *Optional future preferences mode:* By default `store.steampowered.com/account/preferences` stays redirect-blocked so Adult Only checkboxes cannot be re-checked without pausing. If you later want access to unrelated Steam preference sections, an optional mode could allow `/account/preferences` while running a CDP `Runtime.evaluate` script to keep the Adult Only checkboxes unchecked.
+3. **Non-destructive Steam foreground guard (`guard-tray.exe`):** Complementary fallback watching `steam.exe` / `steamwebhelper.exe` for Adult Only / Store Preferences titles/URLs and sending `WM_APPCOMMAND` / `APPCOMMAND_BROWSER_BACKWARD` (never `TerminateProcess` on Steam).
+
+> **Strongest server-side lock:** Steam's **Adult Only Sexual Content** toggle (Content Descriptor ID 3) is stored **server-side** on your Steam account. Pair Desktop Guardian with **Steam Families** (`Steam -> Settings -> Family`, [store.steampowered.com/news/app/593110/view/4605582245626919823](https://store.steampowered.com/news/app/593110/view/4605582245626919823)) with a parent/child role for server-side enforcement across devices.
+
+Manage URL-path rules from the **URL Paths** page in `guard-gui.exe` or via CLI:
+
+```powershell
+& "C:\Program Files\Desktop Guardian\guard-client.exe" url-block list
+& "C:\Program Files\Desktop Guardian\guard-client.exe" url-block preset steam
+& "C:\Program Files\Desktop Guardian\guard-client.exe" url-block add "store.steampowered.com/adultonly"
+& "C:\Program Files\Desktop Guardian\guard-client.exe" url-block remove "store.steampowered.com/account/preferences"
+```
+
 ### Browser Keyword Watcher (Session 1, No Keyboard Hook)
 
 `guard-tray.exe` polls every ~500 ms **only** when the active foreground window belongs to a known browser executable (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `firefox.exe`, `opera.exe`). It reads the address bar via Windows UI Automation (`IUIAutomation`, falling back to `GetWindowTextW`)—it does **not** install a global keyboard hook (`WH_KEYBOARD_LL`), avoiding keylogger-like AV/anti-cheat heuristics.
@@ -266,6 +292,7 @@ foreach ($p in @("HKLM:\SOFTWARE\Policies\Google\Chrome", "HKLM:\SOFTWARE\Polici
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave" -Name "TorDisabled" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Enabled" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" -Name "Locked" -ErrorAction SilentlyContinue
+# Remove ONLY Desktop Guardian's tracked entries from URLBlocklist / WebsiteFilter\Block (check C:\ProgramData\DesktopGuardian\managed-url-policies.json before deleting subkeys)
 Remove-NetFirewallRule -Name "DesktopGuardian-BlockTor-9001" -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -Name "DesktopGuardian-BlockTor-9030" -ErrorAction SilentlyContinue
 

@@ -2,6 +2,7 @@ mod dns_check;
 mod doh_policy;
 mod hosts_manager;
 mod process_enforcer;
+mod steam_cef;
 mod steam_watcher;
 
 use std::fs::{self, OpenOptions};
@@ -16,6 +17,10 @@ use dns_check::{detect_active_dns, DnsStatus};
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
 use process_enforcer::{validate_block_exe_name, ProcessEnforcer};
+use steam_cef::{
+    detect_steam_install_dir, ensure_cef_debug_file, CefFileState, SteamCefWatcher,
+    DEFAULT_STEAM_CEF_PORT,
+};
 use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
 use shared::domain::normalize_domain;
 use shared::hmac_util::{generate_nonce_hex, load_or_create_key, SignedEnvelope};
@@ -28,6 +33,7 @@ use shared::list_import::{large_list_warning, DEFAULT_MAX_DOMAINS};
 use shared::pipe::{run_pipe_server, wake_pipe_server};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
+use shared::url_path::normalize_url_path;
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
 
 const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
@@ -104,6 +110,10 @@ struct ServiceConfig {
     process_interval_secs: u64,
     block_tor_installers: bool,
     test_block_process: Option<String>,
+    enable_steam_cef: bool,
+    no_steam_cef: bool,
+    steam_cef_port: u16,
+    steam_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<ServiceConfig, String> {
@@ -122,6 +132,10 @@ fn parse_args() -> Result<ServiceConfig, String> {
     let mut process_interval_secs = DEFAULT_PROCESS_INTERVAL_SECS;
     let mut block_tor_installers = false;
     let mut test_block_process: Option<String> = None;
+    let mut enable_steam_cef = false;
+    let mut no_steam_cef = false;
+    let mut steam_cef_port = DEFAULT_STEAM_CEF_PORT;
+    let mut steam_dir: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -206,6 +220,26 @@ fn parse_args() -> Result<ServiceConfig, String> {
                 process_interval_secs = secs;
             }
             "--block-tor-installers" => block_tor_installers = true,
+            "--enable-steam-cef" => enable_steam_cef = true,
+            "--no-steam-cef" => no_steam_cef = true,
+            "--steam-cef-port" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--steam-cef-port requires a TCP port (1-65535)".to_string())?;
+                let p: u16 = val
+                    .parse()
+                    .map_err(|_| "--steam-cef-port must be a valid port (1-65535)".to_string())?;
+                if p == 0 {
+                    return Err("--steam-cef-port must be >= 1".to_string());
+                }
+                steam_cef_port = p;
+            }
+            "--steam-dir" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--steam-dir requires a directory path".to_string())?;
+                steam_dir = Some(PathBuf::from(val));
+            }
             "--test-block-process" => {
                 let val = args
                     .next()
@@ -253,6 +287,10 @@ fn parse_args() -> Result<ServiceConfig, String> {
         process_interval_secs,
         block_tor_installers,
         test_block_process,
+        enable_steam_cef,
+        no_steam_cef,
+        steam_cef_port,
+        steam_dir,
     })
 }
 
@@ -275,6 +313,10 @@ fn print_usage() {
     println!("  --steam-interval <secs>     Steam watcher poll interval (default: {DEFAULT_STEAM_INTERVAL_SECS})");
     println!("  --process-interval <secs>   Anti-Tor process enforcer poll interval (default: {DEFAULT_PROCESS_INTERVAL_SECS})");
     println!("  --block-tor-installers      Also terminate torbrowser-install*.exe / tor-browser-*.exe");
+    println!("  --enable-steam-cef          Enable Steam CEF DevTools watcher even in console mode");
+    println!("  --no-steam-cef              Disable Steam CEF DevTools watcher");
+    println!("  --steam-cef-port <port>     Steam CEF loopback port (default: {DEFAULT_STEAM_CEF_PORT})");
+    println!("  --steam-dir <path>          Override detected Steam install directory");
     println!("  --test-block-process <exe>  Console-only decoy executable name for safe termination testing");
 }
 
@@ -290,6 +332,7 @@ struct GuardState {
     doh: DohPolicyManager,
     dns: DnsStatus,
     steam: SteamWatcher,
+    steam_cef: SteamCefWatcher,
     processes: ProcessEnforcer,
     process_interval_secs: u64,
     last_integrity_check: Option<u64>,
@@ -324,6 +367,32 @@ impl GuardState {
         }
         .with_safesearch(cfg.enforce_safesearch, cfg.youtube_restrict_level);
 
+        let cef_enabled = !cfg.no_steam_cef && (cfg.enforce || cfg.enable_steam_cef);
+        let steam_dir = detect_steam_install_dir(cfg.steam_dir.as_deref());
+        if cef_enabled {
+            match ensure_cef_debug_file(steam_dir.as_deref(), false) {
+                Ok(CefFileState::Created(p)) => {
+                    log_line(&format!(
+                        "[steam-cef] Created {} (restart Steam to activate loopback port {}).",
+                        p.display(),
+                        cfg.steam_cef_port
+                    ));
+                }
+                Ok(CefFileState::AlreadyPresent(p)) => {
+                    log_line(&format!("[steam-cef] Debug marker present at {}.", p.display()));
+                }
+                Ok(CefFileState::SteamDirNotFound) => {
+                    log_line("[steam-cef] Steam install directory not found; skipping debug marker.");
+                }
+                Ok(CefFileState::DryRunSkipped) => {}
+                Err(e) => {
+                    log_error(&format!(
+                        "[steam-cef] Could not write .cef-enable-remote-debugging: {e}"
+                    ));
+                }
+            }
+        }
+
         Ok(Self {
             is_service: cfg.service,
             data_dir: cfg.data_dir.clone(),
@@ -336,6 +405,7 @@ impl GuardState {
             doh,
             dns: DnsStatus::default(),
             steam: SteamWatcher::new(Box::new(LoggingSteamPolicyCheck)),
+            steam_cef: SteamCefWatcher::new(cef_enabled, cfg.steam_cef_port),
             processes: ProcessEnforcer::new(
                 cfg.enforce,
                 cfg.block_tor_installers,
@@ -383,6 +453,10 @@ impl GuardState {
 
     fn stand_down_path(&self) -> PathBuf {
         self.data_dir.join("stand-down.json")
+    }
+
+    fn url_manifest_path(&self) -> PathBuf {
+        self.data_dir.join("managed-url-policies.json")
     }
 
     fn save_config(&mut self) -> io::Result<()> {
@@ -476,6 +550,16 @@ impl GuardState {
                 log_error(&format!("[doh] {err}"));
             }
         }
+        let manifest_path = self.url_manifest_path();
+        let (url_upd, url_rem, url_errs) = self
+            .doh
+            .sync_url_blocklist(&self.config.blocked_url_paths, paused, &manifest_path);
+        if url_upd > 0 || url_rem > 0 || !url_errs.is_empty() {
+            log_line(&format!("[url-policy] {}", self.doh.last_url_policy_status()));
+            for err in &url_errs {
+                log_error(&format!("[url-policy] {err}"));
+            }
+        }
     }
 
     fn run_integrity_check(&mut self) {
@@ -538,6 +622,23 @@ impl GuardState {
 
     fn poll_processes(&mut self) {
         let paused = self.paused_until(unix_now_secs()).is_some();
+        let steam_running = self.steam.snapshot().running;
+        let cef_events = self
+            .steam_cef
+            .poll(steam_running, paused, &self.config.blocked_url_paths);
+        for ev in cef_events {
+            if let Some(err) = ev.error {
+                log_error(&format!(
+                    "[steam-cef] Failed redirect for '{}' (rule={}): {err}",
+                    ev.target_url, ev.matched_rule
+                ));
+            } else {
+                log_line(&format!(
+                    "[steam-cef] Redirected '{}' (rule={}) -> https://store.steampowered.com/",
+                    ev.target_url, ev.matched_rule
+                ));
+            }
+        }
         match self
             .processes
             .poll(paused, &self.config.blocked_processes)
@@ -593,6 +694,7 @@ impl GuardState {
                     .map(|sd| format!("{:?} until {}", sd.mode, sd.expires_at));
                 let (mode, dry_run) = self.mode_label();
                 let steam_snap = self.steam.snapshot();
+                let cef_snap = self.steam_cef.snapshot();
                 let proc_snap = self.processes.snapshot();
 
                 Response::Status(ServiceStatus {
@@ -603,6 +705,8 @@ impl GuardState {
                     blocked_count: self.config.blocked_domains.len(),
                     blocked_domains: self.config.blocked_domains.clone(),
                     blocked_keywords: self.config.blocked_keywords.clone(),
+                    blocked_url_paths: self.config.blocked_url_paths.clone(),
+                    url_policy_status: self.doh.last_url_policy_status().to_string(),
                     config_hmac_valid: self.config_hmac_valid,
                     active_stand_down: active_sd,
                     data_dir: self.data_dir.display().to_string(),
@@ -615,6 +719,10 @@ impl GuardState {
                     steam_running: steam_snap.running,
                     steam_pids: steam_snap.pids,
                     steam_policy_status: steam_snap.policy_status,
+                    steam_cef_port: cef_snap.port,
+                    steam_cef_reachable: cef_snap.reachable,
+                    steam_cef_status: cef_snap.status,
+                    steam_cef_redirects: cef_snap.redirects,
                     process_enforcer_status: proc_snap.status,
                     process_terminations: proc_snap.terminations,
                     process_interval_secs: self.process_interval_secs,
@@ -760,6 +868,68 @@ impl GuardState {
                     total_keywords: self.config.blocked_keywords.len(),
                 }
             }
+            Request::AddUrlPath { url_path } => match normalize_url_path(&url_path) {
+                Ok(canonical) => {
+                    if !self.config.blocked_url_paths.contains(&canonical) {
+                        self.config.blocked_url_paths.push(canonical.clone());
+                        self.config.blocked_url_paths.sort();
+                        if let Err(e) = self.save_config() {
+                            return ResponseEnvelope::new(Response::Error {
+                                code: "io_error".to_string(),
+                                message: format!("failed to persist config: {e}"),
+                            });
+                        }
+                    }
+                    let paused = self.paused_until(unix_now_secs()).is_some();
+                    log_line(&format!("[policy] Added URL path block: {canonical}"));
+                    self.sync_doh(paused);
+                    Response::UrlPathAdded {
+                        url_path: canonical,
+                        total_url_paths: self.config.blocked_url_paths.len(),
+                    }
+                }
+                Err(msg) => Response::Error {
+                    code: "invalid_url_path".to_string(),
+                    message: msg,
+                },
+            },
+            Request::RemoveUrlPath { url_path, token } => {
+                let canonical = match normalize_url_path(&url_path) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "invalid_url_path".to_string(),
+                            message: msg,
+                        });
+                    }
+                };
+                let action = ProtectedAction::RemoveUrlPath {
+                    url_path: canonical.clone(),
+                };
+                if let Err(msg) = self.tokens.consume(&token, &action) {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "unauthorized".to_string(),
+                        message: msg,
+                    });
+                }
+                let before = self.config.blocked_url_paths.len();
+                self.config.blocked_url_paths.retain(|p| p != &canonical);
+                if self.config.blocked_url_paths.len() != before {
+                    if let Err(e) = self.save_config() {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "io_error".to_string(),
+                            message: format!("failed to persist config: {e}"),
+                        });
+                    }
+                }
+                let paused = self.paused_until(unix_now_secs()).is_some();
+                log_line(&format!("[policy] Removed URL path block: {canonical}"));
+                self.sync_doh(paused);
+                Response::UrlPathRemoved {
+                    url_path: canonical,
+                    total_url_paths: self.config.blocked_url_paths.len(),
+                }
+            }
             Request::RequestChallenge { action } => {
                 let normalized_action = match action {
                     ProtectedAction::RemoveDomain { domain } => match normalize_domain(&domain) {
@@ -780,6 +950,17 @@ impl GuardState {
                             });
                         }
                     },
+                    ProtectedAction::RemoveUrlPath { url_path } => {
+                        match normalize_url_path(&url_path) {
+                            Ok(p) => ProtectedAction::RemoveUrlPath { url_path: p },
+                            Err(msg) => {
+                                return ResponseEnvelope::new(Response::Error {
+                                    code: "invalid_url_path".to_string(),
+                                    message: msg,
+                                });
+                            }
+                        }
+                    }
                     ProtectedAction::Pause { minutes } => {
                         if minutes == 0 || minutes > MAX_PAUSE_MINUTES {
                             return ResponseEnvelope::new(Response::Error {
@@ -1325,6 +1506,7 @@ mod tests {
             blocked_domains: vec!["example.com".to_string()],
             blocked_keywords: Vec::new(),
             blocked_processes: Vec::new(),
+            blocked_url_paths: Vec::new(),
             paused_until: None,
             updated_at: 1234,
         };
@@ -1350,5 +1532,20 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_manager_never_receives_url_path_entries() {
+        let cfg = BlocklistConfig::default();
+        assert!(cfg
+            .blocked_url_paths
+            .iter()
+            .any(|p| p == "store.steampowered.com/adultonly"));
+        assert!(!cfg
+            .blocked_domains
+            .iter()
+            .any(|d| d.contains("steampowered")));
+        let patched = shared::hosts::patch_hosts("127.0.0.1 localhost\r\n", &cfg.blocked_domains);
+        assert!(!patched.contains("steampowered"));
     }
 }

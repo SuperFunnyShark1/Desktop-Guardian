@@ -8,6 +8,7 @@ use shared::domain::{generate_tld_variants, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
+use shared::url_path::STEAM_URL_PATH_PRESET;
 
 enum Command {
     Status,
@@ -25,6 +26,10 @@ enum Command {
     Keywords,
     AddKeyword(String),
     RemoveKeyword(String),
+    UrlBlockList,
+    UrlBlockAdd(String),
+    UrlBlockRemove(String),
+    UrlBlockPreset(String),
     Pause(u32),
     UninstallToken,
 }
@@ -116,6 +121,33 @@ fn parse_args() -> Result<(String, Command), String> {
             }
             Command::RemoveKeyword(positional[1..].join(" "))
         }
+        "url-block" => {
+            if positional.len() < 2 {
+                return Err("usage: guard-client url-block <list|add|remove|preset> [arg]".to_string());
+            }
+            match positional[1].as_str() {
+                "list" => Command::UrlBlockList,
+                "add" => {
+                    if positional.len() != 3 {
+                        return Err("usage: guard-client url-block add <host/path>".to_string());
+                    }
+                    Command::UrlBlockAdd(positional[2].clone())
+                }
+                "remove" => {
+                    if positional.len() != 3 {
+                        return Err("usage: guard-client url-block remove <host/path>".to_string());
+                    }
+                    Command::UrlBlockRemove(positional[2].clone())
+                }
+                "preset" => {
+                    if positional.len() != 3 {
+                        return Err("usage: guard-client url-block preset steam".to_string());
+                    }
+                    Command::UrlBlockPreset(positional[2].clone())
+                }
+                other => return Err(format!("unknown url-block subcommand: {other}")),
+            }
+        }
         "pause" => {
             if positional.len() != 2 {
                 return Err("usage: guard-client pause <minutes>".to_string());
@@ -144,6 +176,10 @@ fn print_usage() {
     println!("  guard-client [--pipe <name>] keywords");
     println!("  guard-client [--pipe <name>] add-keyword <word or phrase>");
     println!("  guard-client [--pipe <name>] remove-keyword <word or phrase>");
+    println!("  guard-client [--pipe <name>] url-block list");
+    println!("  guard-client [--pipe <name>] url-block add <host/path>");
+    println!("  guard-client [--pipe <name>] url-block remove <host/path>");
+    println!("  guard-client [--pipe <name>] url-block preset steam");
     println!("  guard-client [--pipe <name>] pause <minutes>");
     println!("  guard-client [--pipe <name>] uninstall-token");
 }
@@ -233,6 +269,13 @@ fn main() {
                     println!("  - {d}");
                 }
                 println!("Blocked keywords:  {}", st.blocked_keywords.len());
+                println!("Blocked URL paths: {}", st.blocked_url_paths.len());
+                for p in &st.blocked_url_paths {
+                    println!("  - {p}");
+                }
+                if !st.url_policy_status.is_empty() {
+                    println!("URL policy status: {}", st.url_policy_status);
+                }
                 println!("Config HMAC valid: {}", st.config_hmac_valid);
                 if let Some(sd) = &st.active_stand_down {
                     println!("Stand-down state:  {sd}");
@@ -255,6 +298,15 @@ fn main() {
                     println!("Steam watcher:     not running");
                 }
                 println!("Steam hook:        {}", st.steam_policy_status);
+                if !st.steam_cef_status.is_empty() {
+                    println!(
+                        "Steam CEF:         {} (port={}, reachable={}, redirects={})",
+                        st.steam_cef_status,
+                        st.steam_cef_port,
+                        st.steam_cef_reachable,
+                        st.steam_cef_redirects
+                    );
+                }
                 if !st.process_enforcer_status.is_empty() {
                     println!(
                         "Process guard:     {} (interval={}s, terminations={})",
@@ -526,6 +578,85 @@ fn main() {
             Response::Error { code, message } => Err(format!("[{code}] {message}")),
             other => Err(format!("unexpected response: {other:?}")),
         }),
+        Command::UrlBlockList => call_pipe(&pipe_name, Request::Status).map(|resp| match resp {
+            Response::Status(st) => {
+                println!("Blocked URL paths ({}):", st.blocked_url_paths.len());
+                for p in &st.blocked_url_paths {
+                    println!("  - {p}");
+                }
+                if !st.url_policy_status.is_empty() {
+                    println!("Policy status: {}", st.url_policy_status);
+                }
+                Ok(())
+            }
+            Response::Error { code, message } => Err(format!("[{code}] {message}")),
+            other => Err(format!("unexpected response: {other:?}")),
+        }),
+        Command::UrlBlockAdd(url_path) => {
+            call_pipe(&pipe_name, Request::AddUrlPath { url_path }).map(|resp| match resp {
+                Response::UrlPathAdded {
+                    url_path,
+                    total_url_paths,
+                } => {
+                    println!("Added URL path '{url_path}'. Total URL paths: {total_url_paths}");
+                    println!("Note: verify Vivaldi URLBlocklist support at vivaldi://policy");
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::UrlBlockRemove(url_path) => obtain_unlock_token(
+            &pipe_name,
+            ProtectedAction::RemoveUrlPath {
+                url_path: url_path.clone(),
+            },
+        )
+        .and_then(|token| call_pipe(&pipe_name, Request::RemoveUrlPath { url_path, token }))
+        .map(|resp| match resp {
+            Response::UrlPathRemoved {
+                url_path,
+                total_url_paths,
+            } => {
+                println!("Removed URL path '{url_path}'. Total URL paths: {total_url_paths}");
+                Ok(())
+            }
+            Response::Error { code, message } => Err(format!("[{code}] {message}")),
+            other => Err(format!("unexpected response: {other:?}")),
+        }),
+        Command::UrlBlockPreset(name) => {
+            if !name.trim().eq_ignore_ascii_case("steam") {
+                eprintln!("Error: unknown url-block preset '{name}'. Available: steam");
+                std::process::exit(2);
+            }
+            for entry in STEAM_URL_PATH_PRESET {
+                match call_pipe(
+                    &pipe_name,
+                    Request::AddUrlPath {
+                        url_path: (*entry).to_string(),
+                    },
+                ) {
+                    Ok(Response::UrlPathAdded {
+                        url_path,
+                        total_url_paths,
+                    }) => println!("Added URL path '{url_path}' (total={total_url_paths})"),
+                    Ok(Response::Error { code, message }) => {
+                        eprintln!("Error: [{code}] {message}");
+                        std::process::exit(1);
+                    }
+                    Ok(other) => {
+                        eprintln!("Error: unexpected response: {other:?}");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            println!("Note: verify Vivaldi URLBlocklist support at vivaldi://policy");
+            Ok(Ok(()))
+        }
         Command::Pause(minutes) => obtain_unlock_token(&pipe_name, ProtectedAction::Pause { minutes })
             .and_then(|token| call_pipe(&pipe_name, Request::Pause { minutes, token }))
             .map(|resp| match resp {
