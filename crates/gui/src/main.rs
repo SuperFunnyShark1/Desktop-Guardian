@@ -15,6 +15,8 @@ use shared::challenge::{ChallengePrompt, ProtectedAction};
 use shared::domain::{generate_tld_variants, COMMON_MIRROR_TLDS};
 use shared::ipc::{ServiceStatus, DEFAULT_PIPE_NAME};
 use shared::list_import::DEFAULT_MAX_DOMAINS;
+use shared::schema::unix_now_secs;
+use shared::youtube::{YoutubeBudgetStatus, YoutubeEvalRecord};
 
 const WINDOW_TITLE: &str = "Desktop Guardian";
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\DesktopGuardianGui";
@@ -29,6 +31,7 @@ enum Page {
     BlockedSites,
     UrlPaths,
     Keywords,
+    YoutubeGuard,
     Pause,
     Uninstall,
     Challenge,
@@ -50,6 +53,7 @@ struct GuardGuiApp {
     status: Option<ServiceStatus>,
     status_error: Option<(String, bool)>,
     loading_status: bool,
+    last_status_refresh: Instant,
     banner: Option<(String, Color32)>,
     hero_texture: Option<TextureHandle>,
     dark_titlebar_applied: bool,
@@ -75,6 +79,12 @@ struct GuardGuiApp {
     url_path_input: String,
     url_path_busy: bool,
     url_path_feedback: Option<(String, Color32)>,
+
+    // YouTube AI Guard view
+    yt_check_input: String,
+    yt_check_busy: bool,
+    yt_last_verdict: Option<YoutubeEvalRecord>,
+    yt_check_err: Option<String>,
 
     // Pause view
     pause_minutes: u32,
@@ -149,6 +159,7 @@ impl GuardGuiApp {
             status: None,
             status_error: None,
             loading_status: true,
+            last_status_refresh: Instant::now(),
             banner: None,
             hero_texture,
             dark_titlebar_applied: false,
@@ -166,6 +177,10 @@ impl GuardGuiApp {
             url_path_input: String::new(),
             url_path_busy: false,
             url_path_feedback: None,
+            yt_check_input: String::new(),
+            yt_check_busy: false,
+            yt_last_verdict: None,
+            yt_check_err: None,
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
             challenge: None,
@@ -201,6 +216,7 @@ impl GuardGuiApp {
                     self.status = Some(st);
                     self.status_error = None;
                     self.loading_status = false;
+                    self.last_status_refresh = Instant::now();
                 }
                 WorkerEvent::StatusErr {
                     message,
@@ -208,6 +224,7 @@ impl GuardGuiApp {
                 } => {
                     self.status_error = Some((message, is_pipe_missing));
                     self.loading_status = false;
+                    self.last_status_refresh = Instant::now();
                 }
                 WorkerEvent::AddDomainsDone(report) => {
                     self.add_busy = false;
@@ -245,11 +262,30 @@ impl GuardGuiApp {
                     self.url_path_busy = false;
                     self.url_path_feedback = Some((msg, theme::STATUS_RED));
                 }
+                WorkerEvent::YoutubeCheckDone(rec) => {
+                    self.yt_check_busy = false;
+                    self.yt_check_err = None;
+                    self.yt_last_verdict = Some(rec);
+                }
+                WorkerEvent::YoutubeCheckErr(msg) => {
+                    self.yt_check_busy = false;
+                    self.yt_check_err = Some(msg);
+                }
+                WorkerEvent::YoutubeGuardToggled { enabled } => {
+                    self.banner = Some((
+                        format!(
+                            "YouTube AI Guard is now {}.",
+                            if enabled { "ENABLED" } else { "DISABLED" }
+                        ),
+                        theme::STATUS_GREEN,
+                    ));
+                }
                 WorkerEvent::ChallengeReady(prompt) => {
                     let return_page = match &prompt.action {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
                         ProtectedAction::RemoveUrlPath { .. } => Page::UrlPaths,
                         ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
+                        ProtectedAction::DisableYoutubeGuard => Page::YoutubeGuard,
                         ProtectedAction::Pause { .. } => Page::Pause,
                         ProtectedAction::Uninstall => Page::Uninstall,
                         ProtectedAction::QuitTray => Page::Overview,
@@ -292,6 +328,7 @@ impl GuardGuiApp {
                         ProtectedAction::RemoveDomain { .. } => Page::BlockedSites,
                         ProtectedAction::RemoveUrlPath { .. } => Page::UrlPaths,
                         ProtectedAction::RemoveKeyword { .. } => Page::Keywords,
+                        ProtectedAction::DisableYoutubeGuard => Page::YoutubeGuard,
                         ProtectedAction::Pause { .. } => Page::Overview,
                         ProtectedAction::Uninstall => Page::Uninstall,
                         ProtectedAction::QuitTray => {
@@ -357,6 +394,7 @@ impl GuardGuiApp {
             (Page::BlockedSites, "Blocked Sites"),
             (Page::UrlPaths, "URL Paths"),
             (Page::Keywords, "Keywords"),
+            (Page::YoutubeGuard, "YouTube AI"),
             (Page::Pause, "Pause"),
             (Page::Uninstall, "Uninstall"),
         ];
@@ -473,6 +511,7 @@ impl GuardGuiApp {
                     .clicked()
                     {
                         self.loading_status = true;
+                        self.last_status_refresh = Instant::now();
                         self.worker.send(WorkerCmd::FetchStatus);
                     }
                 });
@@ -661,6 +700,32 @@ impl GuardGuiApp {
                         st.process_terminations, st.process_interval_secs
                     ),
                 );
+            }
+            if !st.youtube_guard_status.is_empty() {
+                let now_unix = unix_now_secs();
+                let (used_secs, limit_reached, _) = st.youtube_budget.effective_at(now_unix);
+                let (yt_label, yt_color) = if !st.youtube_guard_enabled {
+                    ("Disabled", theme::STATUS_AMBER)
+                } else if limit_reached {
+                    ("Limit Reached", theme::STATUS_RED)
+                } else if st.youtube_guard_ready {
+                    ("Ready", theme::STATUS_GREEN)
+                } else if st.youtube_guard_status.starts_with("error:") {
+                    ("Error", theme::STATUS_RED)
+                } else {
+                    ("Loading", theme::ACCENT_LIGHT)
+                };
+                let used_m = used_secs / 60;
+                let limit_m = st.youtube_budget.limit_secs / 60;
+                let sub = if limit_reached {
+                    format!("{used_m}m / {limit_m}m — blocking active")
+                } else {
+                    format!(
+                        "{used_m}m / {limit_m}m watched ({} checked)",
+                        st.youtube_guard_checked
+                    )
+                };
+                theme::stat_card(ui, card_w, "YouTube AI", yt_label, yt_color, &sub);
             }
         });
 
@@ -1272,6 +1337,265 @@ impl GuardGuiApp {
         }
     }
 
+    fn draw_youtube_guard(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("YouTube AI Productivity Guard").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Uses the local CatGuard ONNX models (MobileNetV3-Small + all-MiniLM-L6-v2) + rules.toml to classify YouTube videos. Unproductive watch time accumulates toward a 40-minute limit (resetting every 6 hours); once reached, unproductive videos navigate back (then close the tab if still open). Disabling requires the challenge.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        let now_unix = unix_now_secs();
+        let (enabled, ready, status_text, checked, blocked, allowed, errors, recent, budget) = self
+            .status
+            .as_ref()
+            .map(|s| {
+                (
+                    s.youtube_guard_enabled,
+                    s.youtube_guard_ready,
+                    s.youtube_guard_status.clone(),
+                    s.youtube_guard_checked,
+                    s.youtube_guard_blocked,
+                    s.youtube_guard_allowed,
+                    s.youtube_guard_errors,
+                    s.youtube_recent_evals.clone(),
+                    s.youtube_budget.clone(),
+                )
+            })
+            .unwrap_or((
+                false,
+                false,
+                "service offline".to_string(),
+                0,
+                0,
+                0,
+                0,
+                Vec::new(),
+                YoutubeBudgetStatus::default(),
+            ));
+
+        let (used_secs, limit_reached, remaining_window) = budget.effective_at(now_unix);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (pill_label, pill_color) = if !enabled {
+                    ("DISABLED", theme::STATUS_AMBER)
+                } else if limit_reached {
+                    ("BLOCKING", theme::STATUS_RED)
+                } else if ready {
+                    ("READY", theme::STATUS_GREEN)
+                } else if status_text.starts_with("error:") {
+                    ("ERROR", theme::STATUS_RED)
+                } else {
+                    ("LOADING", theme::ACCENT_LIGHT)
+                };
+                theme::status_pill(ui, pill_label, pill_color);
+                ui.add_space(6.0);
+                ui.label(RichText::new(&status_text).color(theme::TEXT_MUTED).size(12.0));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if enabled {
+                        if theme::danger_button(ui, "Disable AI Guard").clicked() {
+                            self.start_challenge(
+                                ProtectedAction::DisableYoutubeGuard,
+                                Page::YoutubeGuard,
+                            );
+                        }
+                    } else if theme::accent_button(ui, "Enable AI Guard", true).clicked() {
+                        self.worker.send(WorkerCmd::EnableYoutubeGuard);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.loading_status,
+                            egui::Button::new("Refresh").min_size(Vec2::new(72.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.loading_status = true;
+                        self.last_status_refresh = Instant::now();
+                        self.worker.send(WorkerCmd::FetchStatus);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let frac = if budget.limit_secs == 0 {
+                0.0_f32
+            } else {
+                (used_secs as f32 / budget.limit_secs as f32).clamp(0.0, 1.0)
+            };
+            let bar_color = if limit_reached {
+                theme::STATUS_RED
+            } else if frac >= 0.8 {
+                theme::STATUS_AMBER
+            } else {
+                theme::ACCENT_BLUE
+            };
+            let bar_text = if limit_reached {
+                format!(
+                    "{} / {} unproductive — LIMIT REACHED (blocking active)",
+                    YoutubeBudgetStatus::format_duration_mm_ss(used_secs),
+                    YoutubeBudgetStatus::format_duration_mm_ss(budget.limit_secs)
+                )
+            } else {
+                format!(
+                    "{} / {} unproductive watched",
+                    YoutubeBudgetStatus::format_duration_mm_ss(used_secs),
+                    YoutubeBudgetStatus::format_duration_mm_ss(budget.limit_secs)
+                )
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .fill(bar_color)
+                    .text(bar_text),
+            );
+            ui.add_space(4.0);
+            let reset_text = match remaining_window {
+                Some(rem) => format!(
+                    "Resets in {} (6-hour window)",
+                    YoutubeBudgetStatus::format_duration_hh_mm(rem)
+                ),
+                None => "6-hour window starts on first unproductive video.".to_string(),
+            };
+            ui.label(RichText::new(reset_text).color(theme::TEXT_MUTED).size(11.5));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(ui, &format!("Checked: {checked}"), theme::ACCENT_LIGHT);
+                theme::chip(ui, &format!("Unproductive: {blocked}"), theme::STATUS_RED);
+                theme::chip(ui, &format!("Allowed: {allowed}"), theme::STATUS_GREEN);
+                if errors > 0 {
+                    theme::chip(ui, &format!("Errors: {errors}"), theme::STATUS_AMBER);
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Manual Video Check").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.yt_check_input)
+                        .hint_text("Paste YouTube URL or 11-char video ID...")
+                        .desired_width((ui.available_width() - 140.0).max(180.0)),
+                );
+                let can_check = !self.yt_check_busy && !self.yt_check_input.trim().is_empty();
+                if theme::accent_button(
+                    ui,
+                    if self.yt_check_busy {
+                        "Checking..."
+                    } else {
+                        "Check Video"
+                    },
+                    can_check,
+                )
+                .clicked()
+                {
+                    self.yt_check_busy = true;
+                    self.yt_check_err = None;
+                    self.worker.send(WorkerCmd::CheckYoutubeVideo {
+                        raw: self.yt_check_input.clone(),
+                    });
+                }
+            });
+
+            if let Some(err) = &self.yt_check_err {
+                ui.add_space(6.0);
+                theme::chip(ui, err, theme::STATUS_RED);
+            }
+
+            if let Some(rec) = &self.yt_last_verdict {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let (lbl, col) = if rec.block {
+                        ("UNPRODUCTIVE", theme::STATUS_RED)
+                    } else {
+                        ("ALLOW", theme::STATUS_GREEN)
+                    };
+                    theme::status_pill(ui, lbl, col);
+                    if let Some(p) = rec.prob_percent() {
+                        theme::chip(ui, &format!("{p:.1}% unproductive"), col);
+                    }
+                    theme::chip(ui, &rec.reason, theme::TEXT_MUTED);
+                    if rec.cached {
+                        theme::chip(ui, "cached", theme::ACCENT_LIGHT);
+                    }
+                });
+                if let Some(title) = &rec.title {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(title).color(theme::TEXT_PRIMARY).strong());
+                }
+                if let Some(ch) = &rec.channel_name {
+                    ui.label(RichText::new(ch).color(theme::TEXT_MUTED).size(12.0));
+                }
+                if let Some(msg) = &rec.error_message {
+                    ui.label(RichText::new(msg).color(theme::STATUS_AMBER).size(11.5));
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("Recent Evaluations").strong());
+        ui.add_space(4.0);
+        if recent.is_empty() {
+            theme::subtle_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("No YouTube videos evaluated yet in this session.")
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for rec in &recent {
+                    theme::card_frame()
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (lbl, col) = if rec.block {
+                                    ("UNPRODUCTIVE", theme::STATUS_RED)
+                                } else {
+                                    ("ALLOW", theme::STATUS_GREEN)
+                                };
+                                theme::status_pill(ui, lbl, col);
+                                ui.vertical(|ui| {
+                                    let headline = rec
+                                        .title
+                                        .as_deref()
+                                        .unwrap_or(rec.video_id.as_str());
+                                    ui.label(
+                                        RichText::new(headline)
+                                            .color(theme::TEXT_PRIMARY)
+                                            .size(12.5)
+                                            .strong(),
+                                    );
+                                    let ch = rec.channel_name.as_deref().unwrap_or("");
+                                    let prob = rec
+                                        .prob_percent()
+                                        .map(|p| format!("{p:.1}%"))
+                                        .unwrap_or_else(|| "n/a".to_string());
+                                    let sub = if ch.is_empty() {
+                                        format!("{}  •  p={prob}  •  {}", rec.video_id, rec.reason)
+                                    } else {
+                                        format!("{ch}  •  {}  •  p={prob}  •  {}", rec.video_id, rec.reason)
+                                    };
+                                    ui.label(RichText::new(sub).color(theme::TEXT_MUTED).size(11.0));
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
     fn draw_pause(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Pause Protection").size(20.0).strong());
         ui.label(
@@ -1584,6 +1908,15 @@ impl eframe::App for GuardGuiApp {
 
         self.poll_events();
 
+        if matches!(self.page, Page::Overview | Page::YoutubeGuard) {
+            ctx.request_repaint_after(Duration::from_secs(3));
+            if !self.loading_status && self.last_status_refresh.elapsed() >= Duration::from_secs(3)
+            {
+                self.last_status_refresh = Instant::now();
+                self.worker.send(WorkerCmd::FetchStatus);
+            }
+        }
+
         egui::SidePanel::left("dg_sidebar")
             .exact_width(184.0)
             .resizable(false)
@@ -1620,6 +1953,7 @@ impl eframe::App for GuardGuiApp {
                     Page::BlockedSites => self.draw_blocked_sites(ui),
                     Page::UrlPaths => self.draw_url_paths(ui),
                     Page::Keywords => self.draw_keywords(ui),
+                    Page::YoutubeGuard => self.draw_youtube_guard(ui),
                     Page::Pause => self.draw_pause(ui),
                     Page::Uninstall => self.draw_uninstall(ui),
                     Page::Challenge => self.draw_challenge(ctx, ui),

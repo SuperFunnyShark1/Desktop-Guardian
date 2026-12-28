@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::challenge::{ChallengePrompt, ProtectedAction};
 use crate::schema::unix_now_secs;
+use crate::youtube::{YoutubeBudgetStatus, YoutubeEvalRecord};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\DesktopGuardian";
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -61,6 +62,17 @@ pub enum Request {
     RemoveUrlPath { url_path: String, token: String },
     Pause { minutes: u32, token: String },
     UninstallToken { token: String },
+    EvaluateYoutubeVideo { video_id: String },
+    RecordYoutubeWatchTime {
+        elapsed_secs: u64,
+        #[serde(default)]
+        video_id: Option<String>,
+    },
+    SetYoutubeGuardEnabled {
+        enabled: bool,
+        #[serde(default)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,6 +130,24 @@ pub struct ServiceStatus {
     pub last_integrity_check: Option<u64>,
     #[serde(default)]
     pub check_interval_secs: u64,
+    #[serde(default)]
+    pub youtube_guard_enabled: bool,
+    #[serde(default)]
+    pub youtube_guard_ready: bool,
+    #[serde(default)]
+    pub youtube_guard_status: String,
+    #[serde(default)]
+    pub youtube_guard_checked: u64,
+    #[serde(default)]
+    pub youtube_guard_blocked: u64,
+    #[serde(default)]
+    pub youtube_guard_allowed: u64,
+    #[serde(default)]
+    pub youtube_guard_errors: u64,
+    #[serde(default)]
+    pub youtube_recent_evals: Vec<YoutubeEvalRecord>,
+    #[serde(default)]
+    pub youtube_budget: YoutubeBudgetStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +203,11 @@ pub enum Response {
         stand_down_file: String,
         expires_at: u64,
         nonce: String,
+    },
+    YoutubeVerdict(YoutubeEvalRecord),
+    YoutubeBudget(YoutubeBudgetStatus),
+    YoutubeGuardUpdated {
+        enabled: bool,
     },
     Error {
         code: String,

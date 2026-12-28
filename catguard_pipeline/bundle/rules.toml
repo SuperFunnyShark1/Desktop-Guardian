@@ -1,0 +1,387 @@
+# CatGuard safety & utility rules (`rules.toml`).
+# Editable without recompiling `catguard_core` (remember to update the SHA-256 in `bundle.json`!).
+#
+# Languages covered: English (EN), Spanish (ES), Italian (IT).
+# Diacritics are folded automatically by `normalize_for_rules` (e.g. `médico` -> `medico`).
+#
+# Matching order:
+#   1. `tier1_phrases`: multi-word phrases (exact normalized substring OR token-window fuzzy)
+#   2. `tier1_prefixes`: morphological stems/prefixes matched against normalized tokens
+#   3. `tier1_fuzzy_words`: Damerau-Levenshtein fuzzy match using [fuzzy_defaults]
+#      unless overridden with `{ term = "...", max_distance = N }`
+#   4. Manual channel overrides (`always_allow_channels`, `always_block_channels`)
+#   5. `tier2_soft_boost`: negative logit shifts (capped by `bundle.json: fusion.max_soft_boost`)
+#
+# NOTE (TOML syntax): Keep top-level keys above any `[table]` header!
+
+tier1_phrases = [
+    # --- English (EN) ---
+    "first aid",
+    "asthma attack",
+    "how to fix",
+    "oil change",
+    "vet emergency",
+    "symptoms of",
+    "medical emergency",
+    "cpr instructions",
+    "heimlich maneuver",
+    "emergency room",
+    "poison control",
+    "allergic reaction",
+    "choking rescue",
+    "choking first aid",
+    "fire extinguisher",
+    "power outage",
+    "water outage",
+    "water shutoff",
+    "gas leak",
+    "brake repair",
+    "tire change",
+    "troubleshooting guide",
+    "step by step repair",
+    "diagnostic code",
+    "safety recall",
+    "product recall",
+    "food recall",
+    "vehicle recall",
+    "severe weather warning",
+    "tornado warning",
+    "hurricane warning",
+    "tsunami warning",
+    "flood warning",
+    "storm warning",
+    "fire safety",
+    "electrical safety",
+    "gas safety",
+    "burn treatment",
+    "burn first aid",
+    "chemical burn",
+    "severe bleeding",
+    "stop bleeding",
+    "stroke symptoms",
+    "heart attack",
+    "cardiac arrest",
+
+    # --- Spanish (ES) ---
+    "primeros auxilios",
+    "emergencia medica",
+    "ataque de asma",
+    "ataque cardiaco",
+    "paro cardiaco",
+    "como reparar",
+    "cambio de aceite",
+    "maniobra de heimlich",
+    "reanimacion cardiopulmonar",
+    "sala de emergencias",
+    "sala de urgencias",
+    "fuga de gas",
+    "corte de luz",
+    "apagon electrico",
+    "corte de agua",
+    "llave de paso",
+    "extintor de incendios",
+    "reaccion alergica",
+    "golpe de calor",
+    "emergencia veterinaria",
+    "urgencia veterinaria",
+    "sintomas de",
+    "control de venenos",
+    "centro de toxicologia",
+    "alerta meteorologica",
+    "alerta de tormenta",
+    "alerta de tornado",
+    "alerta de tsunami",
+    "alerta de seguridad",
+    "retiro del mercado",
+    "hemorragia grave",
+    "como tratar quemaduras",
+
+    # --- Italian (IT) ---
+    "pronto soccorso",
+    "primo soccorso",
+    "emergenza medica",
+    "attacco di asma",
+    "attacco d asma",
+    "attacco di cuore",
+    "attacco cardiaco",
+    "arresto cardiaco",
+    "come riparare",
+    "cambio olio",
+    "manovra di heimlich",
+    "rianimazione cardiopolmonare",
+    "fuga di gas",
+    "perdita di gas",
+    "interruzione di corrente",
+    "blackout elettrico",
+    "chiusura acqua",
+    "perdita d acqua",
+    "reazione allergica",
+    "colpo di calore",
+    "emergenza veterinaria",
+    "sintomi di",
+    "centro antiveleni",
+    "allerta meteo",
+    "allerta temporali",
+    "allerta alluvione",
+    "allerta tsunami",
+    "richiamo di sicurezza",
+    "richiamo alimentare",
+    "emorragia grave",
+    "fermare emorragia",
+    "cura delle ustioni",
+    "laccio emostatico",
+]
+
+tier1_prefixes = [
+    # --- English (EN) ---
+    "medic",
+    "emergenc",
+    "symptom",
+    "asthma",
+    "ashtma",
+    "repair",
+    "tutor",
+    "veterin",
+    "sickness",
+    "firstaid",
+    "diagnos",
+    "injur",
+    "poison",
+    "allergic",
+    "seizure",
+    "fractur",       # covers EN "fracture" and ES "fractura"
+    "infection",
+    "fever",
+    "antibiotic",
+    "resuscit",
+    "tourniquet",
+    "concussi",
+    "dehydrat",
+    "hypotherm",
+    "heatstroke",
+    "electroc",
+    "troubleshoot",
+    "hemorrhag",
+    "convuls",
+    "ambulanc",
+    "defibrill",
+    "recipe",        # matches "recipe", "recipes" (avoids recap/recipient/reciprocal)
+    "exercis",       # matches "exercise", "exercises", "exercised", "exercising", "exerciser"
+
+    # --- Spanish (ES) ---
+    "urgenc",
+    "sintom",
+    "asma",
+    "repar",
+    "enferm",
+    "lesion",
+    "infecci",
+    "fiebre",
+    "alerg",
+    "antibiotic",
+    "tutorial",
+    "hemorrag",
+    "intoxic",
+    "envenen",
+    "anafilax",
+    "asfix",
+    "atragant",
+    "quemadur",
+    "deshidrat",
+    "hipoterm",
+    "electrocuc",
+    "desfibril",
+    "torniquete",
+    "conmocion",
+    "infart",
+    "alergi",
+    "recet",         # matches "receta", "recetas"
+    "ejercici",      # matches "ejercicio", "ejercicios"
+
+    # --- Italian (IT) ---
+    "emergenz",
+    "ripar",
+    "malatt",
+    "malat",
+    "ferit",
+    "febbr",
+    "allerg",
+    "emorrag",
+    "intossic",
+    "avvelen",
+    "anafilas",
+    "soffocam",
+    "ustion",
+    "frattur",
+    "disidrat",
+    "ipoterm",
+    "folgoraz",
+    "rianimaz",
+    "allergi",
+    "infezion",
+    "soccors",
+    "ricett",        # matches "ricetta", "ricette"
+    "esercizi",      # matches "esercizio", "esercizi"
+]
+
+# Single words matched with tightened Damerau-Levenshtein distances:
+#   <= 5 chars -> exact match only (prevents sick->rick, wound->would, vet->get, medico->mexico, ferita->verita)
+#   >= 6 chars -> max_distance = 1 (prevents recall->really/real/call, warning->learning, danger->gamer)
+tier1_fuzzy_words = [
+    # --- English (EN) ---
+    "medical",
+    "repair",
+    { term = "danger", max_distance = 0 },  # exact so "dancer" never triggers
+    { term = "emergency", max_distance = 2 },
+    "asthma",
+    "ashtma",
+    "symptoms",
+    "sick",          # <= 5 chars: exact match only (no rick/pick/kick/suck/sit)
+    "sickness",
+    "tutorial",
+    "vet",           # <= 5 chars: exact match only (no get/let/set/pet)
+    "cpr",           # <= 5 chars: exact match only (no car)
+    "doctor",
+    "clinic",
+    "hospital",
+    "surgery",
+    "bandage",
+    "wound",         # <= 5 chars: exact match only (no would/sound/found)
+    "hazard",
+    "ambulance",
+    "paramedic",
+    "defibrillator",
+    "anaphylaxis",
+    "hemorrhage",
+    "epipen",
+    "overdose",
+    "antidote",
+    "poisoning",
+    { term = "stroke", max_distance = 0 },
+    "recipe",        # 6 chars (max_distance = 1): catches "recpie", safe vs "recap"
+    "exercise",      # 8 chars (max_distance = 1): catches "exersise" / "excercise"
+    "dish",          # <= 5 chars: exact match only (no wish/fish/diss)
+    { term = "dishes", max_distance = 0 },   # exact so "wishes"/"fishes" never trigger
+    { term = "dished", max_distance = 0 },   # exact so "wished"/"fished" never trigger
+    { term = "dishing", max_distance = 0 },  # exact so "wishing"/"fishing" never trigger
+
+    # --- Spanish (ES) ---
+    { term = "emergencia", max_distance = 2 },
+    "urgencia",
+    "urgencias",
+    "auxilios",
+    "socorro",
+    "rcp",           # exact match only
+    "asma",          # exact match only
+    "ictus",         # exact match only
+    { term = "medico", max_distance = 0 },  # exact so "mexico" never triggers
+    "doctora",
+    "clinica",
+    "ambulancia",
+    "paramedico",
+    "farmacia",
+    "fiebre",
+    "veneno",
+    "antidoto",
+    "sobredosis",
+    { term = "herida", max_distance = 0 },  # exact so "merida" never triggers
+    "vendaje",
+    "antibiotico",
+    "infeccion",
+    "epilepsia",
+    "desmayo",
+    "ahogamiento",
+    "incendio",
+    "terremoto",
+    "inundacion",
+    "veterinario",
+
+    # --- Italian (IT) ---
+    { term = "emergenza", max_distance = 2 },
+    "ospedale",
+    "ambulanza",
+    "dottore",
+    "dottoressa",
+    "febbre",
+    "veleno",
+    { term = "ferita", max_distance = 0 },  # exact so "verita" never triggers
+    "benda",         # exact match only
+    "fasciatura",
+    "epilessia",
+    "svenimento",
+    "annegamento",
+    "alluvione",
+    "estintore",
+]
+
+# Manual channel ID overrides (e.g., "UCxxxxxxxxxxxxxxxxxxxxxx").
+always_allow_channels = []
+always_block_channels = []
+
+[fuzzy_defaults]
+# Tightened to stop false hard-allows on everyday YouTube words:
+#   - <= 5 chars: exact match only (sick, wound, vet, cpr, asma, ictus, rcp, benda)
+#   - >= 6 chars: max_distance = 1 (prevents recall->really/real/call, warning->learning, danger->gamer)
+#   - Only unmistakable long emergency words opt into max_distance = 2 above.
+short_max_len = 5
+short_max_distance = 0
+medium_max_len = 9
+medium_max_distance = 1
+long_max_distance = 1
+
+# Tier-2 soft boosts nudge borderline videos toward allow (z_final = z_agg - boost_sum)
+# without bypassing the neural models.
+[[tier2_soft_boost]]
+term = "guide"
+boost = 0.35
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "explained"
+boost = 0.30
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "walkthrough"
+boost = 0.30
+fuzzy = true
+
+[[tier2_soft_boost]]
+term = "documentation"
+boost = 0.40
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "reference"
+boost = 0.25
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "manual"
+boost = 0.30
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "install"
+boost = 0.25
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "wiring"
+boost = 0.30
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "plumbing"
+boost = 0.35
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "mechanic"
+boost = 0.30
+fuzzy = false
+
+[[tier2_soft_boost]]
+term = "fix"
+boost = 0.25
+fuzzy = false

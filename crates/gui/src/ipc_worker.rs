@@ -12,6 +12,7 @@ use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 use shared::url_path::STEAM_URL_PATH_PRESET;
+use shared::youtube::{parse_youtube_video_id_or_url, YoutubeEvalRecord};
 
 #[derive(Debug, Clone)]
 pub struct AddDomainsReport {
@@ -55,6 +56,10 @@ pub enum WorkerCmd {
         url_path: String,
     },
     AddSteamUrlPreset,
+    CheckYoutubeVideo {
+        raw: String,
+    },
+    EnableYoutubeGuard,
     RequestChallenge {
         action: ProtectedAction,
     },
@@ -86,6 +91,11 @@ pub enum WorkerEvent {
         message: String,
     },
     UrlPathErr(String),
+    YoutubeCheckDone(YoutubeEvalRecord),
+    YoutubeCheckErr(String),
+    YoutubeGuardToggled {
+        enabled: bool,
+    },
     ChallengeReady(ChallengePrompt),
     ChallengeRequestErr(String),
     ChallengeWait {
@@ -433,6 +443,46 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                 Err((msg, _)) => vec![WorkerEvent::UrlPathErr(msg)],
             }
         }
+        WorkerCmd::CheckYoutubeVideo { raw } => {
+            let video_id = match parse_youtube_video_id_or_url(&raw) {
+                Ok(id) => id,
+                Err(msg) => return vec![WorkerEvent::YoutubeCheckErr(msg)],
+            };
+            match call_pipe(pipe, Request::EvaluateYoutubeVideo { video_id }) {
+                Ok(Response::YoutubeVerdict(rec)) => vec![
+                    WorkerEvent::YoutubeCheckDone(rec),
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::YoutubeCheckErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::YoutubeCheckErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::YoutubeCheckErr(msg)],
+            }
+        }
+        WorkerCmd::EnableYoutubeGuard => {
+            match call_pipe(
+                pipe,
+                Request::SetYoutubeGuardEnabled {
+                    enabled: true,
+                    token: None,
+                },
+            ) {
+                Ok(Response::YoutubeGuardUpdated { enabled }) => vec![
+                    WorkerEvent::YoutubeGuardToggled { enabled },
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::YoutubeCheckErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::YoutubeCheckErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::YoutubeCheckErr(msg)],
+            }
+        }
         WorkerCmd::AddSteamUrlPreset => {
             let mut count = 0usize;
             for entry in STEAM_URL_PATH_PRESET {
@@ -562,6 +612,10 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     token,
                 },
                 ProtectedAction::Uninstall => Request::UninstallToken { token },
+                ProtectedAction::DisableYoutubeGuard => Request::SetYoutubeGuardEnabled {
+                    enabled: false,
+                    token: Some(token),
+                },
                 ProtectedAction::QuitTray => {
                     return vec![WorkerEvent::ActionSucceeded {
                         action,
@@ -625,6 +679,17 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     ),
                     stand_down_file: Some(stand_down_file),
                 }],
+                Ok(Response::YoutubeGuardUpdated { enabled }) => vec![
+                    WorkerEvent::ActionSucceeded {
+                        action,
+                        message: format!(
+                            "YouTube AI Guard is now {}.",
+                            if enabled { "ENABLED" } else { "DISABLED" }
+                        ),
+                        stand_down_file: None,
+                    },
+                    fetch_status_event(pipe),
+                ],
                 Ok(Response::Error { code, message }) => vec![WorkerEvent::ActionFailed {
                     message: format!("[{code}] {message}"),
                 }],

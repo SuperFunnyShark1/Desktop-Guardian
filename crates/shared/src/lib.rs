@@ -10,3 +10,4 @@ pub mod pipe;
 pub mod schema;
 pub mod service_info;
 pub mod url_path;
+pub mod youtube;

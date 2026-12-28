@@ -1,0 +1,138 @@
+{
+  "schema_version": "1.0",
+  "positive_class": "unproductive",
+  "text_cleaning_cases": [
+    {
+      "name": "emoji_replaced_with_space",
+      "raw": "python\ud83d\udd25guide",
+      "hashtag_wall_min_run": 3,
+      "expected_cleaned": "python guide"
+    },
+    {
+      "name": "urls_timestamps_and_hashtag_wall",
+      "raw": "Intro 01:23 check https://example.com/abc and www.test.org/x #a #b #c",
+      "hashtag_wall_min_run": 3,
+      "expected_cleaned": "Intro check and"
+    },
+    {
+      "name": "isolated_hashtags_and_preserved_symbols",
+      "raw": "C# #rust #1 rating 2*3=6 #guide 10:05",
+      "hashtag_wall_min_run": 3,
+      "expected_cleaned": "C# rust #1 rating 2*3=6 guide"
+    },
+    {
+      "name": "zwj_skin_tone_flag_and_keycap_stripped",
+      "raw": "Hello \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66 world \ud83d\udc4d\ud83c\udffd \ud83c\uddfa\ud83c\uddf8 1\ufe0f\u20e3 2025",
+      "hashtag_wall_min_run": 3,
+      "expected_cleaned": "Hello world 2025"
+    }
+  ],
+  "formatted_text_cases": [
+    {
+      "name": "canonical_format_order",
+      "title": "python\ud83d\udd25guide",
+      "channel_name": "Tech Lab",
+      "description": "Learn basics at https://example.com 00:30 #one #two #three",
+      "hashtag_wall_min_run": 3,
+      "expected_formatted": "Title: python guide | Channel: Tech Lab | Description: Learn basics at"
+    }
+  ],
+  "decision_cases": [
+    {
+      "name": "both_modalities_high_unprod",
+      "fusion": {
+        "w_vis": 0.34480607509613037,
+        "w_text": 0.9526761174201965,
+        "b": 0.2926383316516876,
+        "w_text_only": 1.0287315845489502,
+        "b_text_only": 0.2712692320346832,
+        "w_vis_only": 0.711715579032898,
+        "b_vis_only": -0.18274661898612976,
+        "w_curr": 0.3,
+        "decision_threshold": 0.67,
+        "max_soft_boost": 2.0
+      },
+      "z_vis": 2.0,
+      "z_text": 1.5,
+      "channel_mean_logit": 1.0,
+      "soft_boost_sum": 0.0,
+      "expected_z_video": 2.41126466,
+      "expected_z_agg": 1.4233794,
+      "expected_z_final": 1.4233794,
+      "expected_prob": 0.80586765,
+      "expected_block": true
+    },
+    {
+      "name": "borderline_soft_boost",
+      "fusion": {
+        "w_vis": 0.34480607509613037,
+        "w_text": 0.9526761174201965,
+        "b": 0.2926383316516876,
+        "w_text_only": 1.0287315845489502,
+        "b_text_only": 0.2712692320346832,
+        "w_vis_only": 0.711715579032898,
+        "b_vis_only": -0.18274661898612976,
+        "w_curr": 0.3,
+        "decision_threshold": 0.67,
+        "max_soft_boost": 2.0
+      },
+      "z_vis": 0.3,
+      "z_text": 0.2,
+      "channel_mean_logit": null,
+      "soft_boost_sum": 0.5,
+      "expected_z_video": 0.58661538,
+      "expected_z_agg": 0.58661538,
+      "expected_z_final": 0.08661538,
+      "expected_prob": 0.52164032,
+      "expected_block": false
+    },
+    {
+      "name": "text_only_fallback",
+      "fusion": {
+        "w_vis": 0.34480607509613037,
+        "w_text": 0.9526761174201965,
+        "b": 0.2926383316516876,
+        "w_text_only": 1.0287315845489502,
+        "b_text_only": 0.2712692320346832,
+        "w_vis_only": 0.711715579032898,
+        "b_vis_only": -0.18274661898612976,
+        "w_curr": 0.3,
+        "decision_threshold": 0.67,
+        "max_soft_boost": 2.0
+      },
+      "z_vis": null,
+      "z_text": 1.2,
+      "channel_mean_logit": -0.4,
+      "soft_boost_sum": 0.0,
+      "expected_z_video": 1.50574713,
+      "expected_z_agg": 0.17172414,
+      "expected_z_final": 0.17172414,
+      "expected_prob": 0.54282585,
+      "expected_block": false
+    },
+    {
+      "name": "vision_only_fallback",
+      "fusion": {
+        "w_vis": 0.34480607509613037,
+        "w_text": 0.9526761174201965,
+        "b": 0.2926383316516876,
+        "w_text_only": 1.0287315845489502,
+        "b_text_only": 0.2712692320346832,
+        "w_vis_only": 0.711715579032898,
+        "b_vis_only": -0.18274661898612976,
+        "w_curr": 0.3,
+        "decision_threshold": 0.67,
+        "max_soft_boost": 2.0
+      },
+      "z_vis": -1.5,
+      "z_text": null,
+      "channel_mean_logit": -0.5,
+      "soft_boost_sum": 0.0,
+      "expected_z_video": -1.25031999,
+      "expected_z_agg": -0.725096,
+      "expected_z_final": -0.725096,
+      "expected_prob": 0.3262718,
+      "expected_block": false
+    }
+  ]
+}

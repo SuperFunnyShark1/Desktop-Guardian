@@ -112,3 +112,79 @@
   - `cargo test --workspace --offline`: **63 passed, 0 failed, 1 ignored** (`29` shared, `22` service + `1` ignored, `7` tray, `3` gui, `2` watchdog; includes real loopback `TcpListener` mock server test).
   - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 835 KB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 455.5 KB, `guard-tray.exe` 658.5 KB, `guard-gui.exe` 4.00 MB).
   - PowerShell AST (zero `&&`) and `-DryRun` checks passed for `--steam-cef-port 8080` and `-RemoveSteamDebugFile`. No `-Harden` or live Windows service changes were executed.
+
+### Phase 9 — CatGuard YouTube AI Productivity Guard & One-Click Installer (`install.bat`)
+- **Workspace & Shared YouTube Protocol (`Cargo.toml`, `challenges/challenges.json`, `crates/shared/src/youtube.rs`, `challenge.rs`, `schema.rs`, `ipc.rs`, `pipe.rs`)**
+  - Excluded nested `catguard_pipeline` workspace from root `Cargo.toml` so `crates/service` path-links `catguard_core` cleanly without disturbing `catguard_pipeline`.
+  - Added `extract_youtube_video_id` / `parse_youtube_video_id_or_url` (supports `youtube.com/watch?v=...`, `/shorts/`, `/live/`, `/embed/`, `youtu.be/`, bare or scheme-prefixed hosts; ignores non-video YouTube pages and other domains) and `YoutubeEvalRecord` (probability stored in basis points `0..=10000`).
+  - Added HMAC-protected `youtube_guard_enabled: bool` (default `true`), `DisableYoutubeGuard` challenge action, `EvaluateYoutubeVideo` / `SetYoutubeGuardEnabled` IPC commands, and `youtube_guard_*` status fields; bumped `MAX_CONCURRENT_CLIENTS` from `4` to `8`.
+- **WinHTTP YouTube Fetcher & Async ONNX Engine (`crates/service/src/youtube_fetch.rs`, `crates/service/src/youtube_guard.rs`, `crates/service/src/main.rs`)**
+  - Implemented `MetadataProvider` and `ThumbnailProvider` using Windows native **WinHTTP** (no new TLS/HTTP crate dependencies): watch-page `ytInitialPlayerResponse.videoDetails` parser, public channel Atom RSS parser (`/feeds/videos.xml`), and `i.ytimg.com` thumbnail fetcher (`mqdefault.jpg` with `hqdefault.jpg` fallback).
+  - Linked `catguard_core` (`onnx`, `sqlite-cache`) without modifying `catguard_pipeline/catguard_core`. Initialized asynchronously on a background thread (`catguard-init`) so SCM startup never stalls while SHA-256 checking the 91 MB text model, and evaluated videos outside `GuardState`'s mutex. Errors fail safe (`ALLOW`).
+  - **ONNX Runtime v1.20.1 compatibility finding:** Both `.onnx` models use ONNX IR version 10 (PyTorch 2.16). Windows' `System32\onnxruntime.dll` (v1.17) rejects IR 10, and Edge/EdgeWebView2's built-in DLL strips `GatherND(13)` / `NchwcConv` kernels. Switched to full official Microsoft `onnxruntime-win-x64-1.20.1` (`onnxruntime.dll`, SHA-256–pinned zip `78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581`) with `GraphOptimizationLevel::All` and 2 intra-op threads; placed locally in gitignored `catguard_pipeline/bundle/onnxruntime.dll`.
+- **Browser YouTube Detection & Progressive Blocking (`crates/tray/src/keyword_watcher.rs`, `crates/tray/Cargo.toml`)**
+  - Reuses Session 1 UIA browser address-bar reader (Steam remains strictly excluded). Dispatches unseen video IDs to a background `yt-eval-worker` thread (TTL caches: 30 s pending, 10 min verdicts, 3 s `engine_not_ready` retry, 15 s errors).
+  - **Vivaldi UIA address-bar fix:** Vivaldi renders its entire UI chrome—including the address bar (`urlFieldInput` / `vivaldi-addressfield`)—inside an outer HTML UI `Document` (`RootWebArea`), so the previous `doc_count > 0` check always returned `None` on Vivaldi. Added Vivaldi-aware ancestor checking that allows `urlFieldInput` / `toolbar-addressbar` at `doc_count <= 1` while still excluding nested `webview-container` / `webpageview` / `doc_count >= 2` webpage inputs (e.g., Gemini chat, YouTube comments).
+  - Progressively blocks unproductive videos: (0) **Browser Back** (`VK_BROWSER_BACK` via `SendInput` when foreground and unmodified, `WM_APPCOMMAND` fallback), (1) after `1.2 s` **Ctrl+W** via `SendInput` (only if foreground matches and Shift/Alt are not held), (2) after `2.0 s` `WM_CLOSE` fallback.
+- **CLI, GUI, One-Click Installer & Docs (`crates/client`, `crates/gui`, `install.bat`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `.github/workflows/release.yml`, `.gitignore`, `README.md`, `catguard_pipeline/README.md`)**
+  - Added CLI `youtube-check <url-or-id>`, `youtube-guard enable`, `youtube-guard disable` (challenge-gated), and `status` summary fields.
+  - Added GUI **YouTube AI** sidebar page (enable/disable toggle, manual URL/ID check, counters, recent evaluations list) and **YouTube AI** stat card on **Overview**.
+  - Created double-clickable `install.bat` (auto-elevates via UAC, auto-loads VS `vcvars64.bat` and builds if needed, 4 numbered install modes, launches tray). Updated `scripts/install.ps1` to stop existing non-hardened instances before updating, refuse overwriting `.hardened` installs, copy `catguard_bundle/`, copy or SHA-256–verified download full Microsoft `onnxruntime.dll` v1.20.1, pass `--catguard-bundle`, and support `-LaunchTray`.
+  - Updated `.gitignore` to ignore `*.onnx`, `onnxruntime.dll`, `*.sqlite*`, `*.db`, override logs, `catguard_pipeline/bundle_backup_*/`, `dist/`, and `*.log*`.
+- **Verification**
+  - Real-ONNX end-to-end integration test (`cargo test --locked --offline -p service youtube_guard -- --ignored --nocapture`): **PASS** (`Level3 / All` on ORT v1.20.1):
+    - `thumbnail_cnn.onnx`: `z_vis = -0.58010024`
+    - Educational sample (3Blue1Brown): `ALLOW` (`z_text = -3.6407526`, `p = 2.24%`)
+    - Unproductive sample (PrankBros): `BLOCK` (`z_text = +1.6327324`, `p = 87.55%`)
+  - `cargo test --workspace --locked --offline`: **75 passed, 0 failed, 2 ignored** (`34` shared, `28` service + `2` ignored, `8` tray, `3` gui, `2` watchdog).
+  - `cargo test --manifest-path catguard_pipeline/Cargo.toml --offline`: **30 passed, 0 failed** (`4` cli, `13` parity/integration, `13` rules/preprocess).
+  - `cargo build --release --workspace --locked --offline`: **0 warnings** (`guard-service.exe` 5.28 MB, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 522.5 KB, `guard-tray.exe` 765 KB, `guard-gui.exe` 4.49 MB).
+  - PowerShell AST (zero `&&`/`||`), `-DryRun` checks on `scripts/install.ps1` and `scripts/uninstall.ps1`, and `git check-ignore` checks all passed. No `-Harden`, `-EnableSafeDns`, or live Windows service changes were executed.
+
+### Phase 10 — Language Detection (`lingua`) & Spanish/Italian → English Translation (`Opus-MT`)
+- **Feature-gated architecture (`catguard_pipeline/catguard_core`)**
+  - Kept `default = ["mock-backend", "sqlite-cache"]` untouched; added `lingua-detect` (`lingua v1.8.0`, `default-features = false`, `features = ["english", "spanish", "italian"]`) and `opus-mt` (`onnx`).
+  - Added `DetectedLanguage`, `LanguageDetection`, `TranslationError`, `LanguageDetector`, `TextTranslator`, `NoopLanguageDetector`, `PassThroughTranslator`, `LinguaLanguageDetector` (`src/lang_detect.rs`), pure-Rust Viterbi Unigram SentencePiece encoder/detokenizer + repetition guard + lazy-loading CPU `OpusMtTranslator` (`src/opus_mt.rs`).
+  - Updated `pipeline.rs` ordering: pre-translation multilingual Tier-1 allowlist → channel overrides → clean title & description snippet (`channel_name` untouched) → `lingua` detection → separate title/desc translation (non-fatal on error) → post-translation English Tier-1 allowlist → CNN/text scoring with optional `translated_decision_threshold` and `translate_channel_context`.
+- **Exported, quantized & bundled Opus-MT models (`catguard_pipeline/scripts/export_opus_mt.py`)**
+  - Exported via existing `productivity_cat_guard` Conda env (`torch 2.16.0+cu132`, `transformers 5.27.1`, `dynamo=False`, opset 17, `QUInt8` MatMul dynamic quantization) with disposable `sentencepiece` temp dir (cleaned up afterward; Conda env untouched).
+  - Bundled all 6 files + SHA-256 checksums under `catguard_pipeline/bundle/translation/`:
+    - `es_en/`: **516.1 MB** (`encoder_model.onnx` 146.25 MB, `decoder_model.onnx` 184.49 MB, `decoder_with_past_model.onnx` 181.42 MB, `source_unigram.json` 2.56 MB, `target_vocab.json` 1.37 MB, `opus_config.json` 782 B).
+    - `it_en/`: **621.81 MB** (`encoder_model.onnx` 176.29 MB, `decoder_model.onnx` 222.09 MB, `decoder_with_past_model.onnx` 219.03 MB, `source_unigram.json` 2.55 MB, `target_vocab.json` 1.85 MB, `opus_config.json` 782 B).
+  - Generated 15-case `catguard_pipeline/tests/fixtures/translation_parity.json` (Spanish + Italian).
+- **Rules, bundle, mock fixture, CLI & Windows integration**
+  - Expanded Spanish/Italian phrases & stems in `bundle/rules.toml`, enabled `translation` in `bundle/bundle.json` with updated `rules.toml` SHA-256, and moved offline mock tests to `tests/fixtures/mock_bundle/`.
+  - Added `detect-lang` and `translate` subcommands to `catguard_cli` and updated `docs/AGENT_HANDOFF.md` with Android ML Kit + UniFFI guidance.
+  - Enabled `features = ["onnx", "sqlite-cache", "lingua-detect", "opus-mt"]` in `crates/service/Cargo.toml`, wired `LinguaLanguageDetector` + `OpusMtTranslator` into `crates/service/src/youtube_guard.rs`, and updated `scripts/install.ps1` to copy `translation\{es_en,it_en}\*`.
+- **Verification**
+  - `catguard_pipeline` default tests: **35 passed, 0 failed** (`4` cli, `13` parity, `13` rules, `5` translation/unigram).
+  - `catguard_pipeline` `--features lingua-detect`: **all passed**.
+  - 15-case real Opus-MT parity test (`--features onnx,lingua-detect,opus-mt`): **PASS** — **15/15 exact source token IDs**, `exact_pt = 13/15`, `exact_py_ort = 13/15`, `best_overlap = 1.00` on all 15/15.
+  - Release CLI timings (cold load incl. SHA-256 + 3 ONNX sessions): ES `1106.95 ms`, IT `1247.23 ms`.
+  - Windows app `cargo test --workspace`: **76 passed, 0 failed, 3 ignored**; real `youtube_guard` end-to-end test: **PASS** (Spanish video detected `es`, translated, blocked at `92.24%` with `channel_name` preserved verbatim).
+  - Windows app `cargo build --release --workspace`: **0 warnings** (`guard-service.exe` 17.55 MB incl. embedded `lingua` en/es/it models, `guard-watchdog.exe` 254.5 KB, `guard-client.exe` 522.5 KB, `guard-tray.exe` 768.5 KB, `guard-gui.exe` 4.49 MB).
+  - PowerShell AST (zero `&&`/`||`) and `-DryRun` checks passed on `scripts/install.ps1` and `scripts/uninstall.ps1`.
+- **UIA stall & fullscreen fix (`crates/tray/src/keyword_watcher.rs`)**
+  - Diagnosed 12–30 s delays between `Verdict BLOCK` and `Browser Back` in `%TEMP%\guard-tray.log`: `FindAll(Edit)` was walking YouTube's entire `<webview>` DOM every 500 ms on an STA worker thread without a message pump, stalling whenever a video played without user input.
+  - Switched COM init to `COINIT_MULTITHREADED` (MTA), added per-HWND cached `IUIAutomationElement` fast path (`~1–5 ms`, zero tree walk), switched Vivaldi discovery to `FindFirst("urlFieldInput")` with a pruned chrome-only BFS fallback (max 300 nodes, never enters `webview-container`/`webpageview`/2nd-level `Document`), added fullscreen hidden-address-bar title fallback (`title_matches_youtube_video`), cleared stale per-HWND block state on navigation, and added slow-UIA (`>= 300 ms`) logging.
+
+### Phase 11 — 40-Minute / 6-Hour YouTube Watch-Time Budget & `recipe`/`dish`/`exercise` Allowlist
+- **Tier-1 allowlist (`catguard_pipeline/bundle/rules.toml`, `bundle.json`, `tests/fixtures/mock_bundle/`)**
+  - Added EN prefixes `recipe` (`recipe`/`recipes`) and `exercis` (`exercise`/`exercises`/`exercising`/`exercised`/`exerciser`), ES prefixes `recet`/`ejercici`, and IT prefixes `ricett`/`esercizi`.
+  - Added fuzzy words `recipe` (dist 1) and `exercise` (dist 1), plus exact-match `dish`, `dishes`, `dished`, `dishing` (avoiding false positives on `dishonored`, `dishonest`, `wishes`, `fishes`, `wishing`, `fishing`).
+  - Recomputed and updated `rules.toml` SHA-256 (`1564ab80f19818fa045050216d4a61b595be4ab0f35c2d0e57d06f35de324b0f`) in both `bundle.json` files (`decision_threshold` stays `0.60`).
+- **Watch-time budget tracking (`crates/shared`, `crates/service`, `crates/tray`, `crates/gui`, `crates/client`)**
+  - Added `YoutubeWatchBudget` & `YoutubeBudgetStatus` (default 40 min / 2400 s limit, 6 h / 21,600 s rolling reset window starting on the first unproductive second, single-call delta clamped to 60 s), `Request::RecordYoutubeWatchTime`, `Response::YoutubeBudget`, and `ServiceStatus.youtube_budget`.
+  - Persisted watch state in HMAC-signed `youtube_budget.json` (+ `youtube_budget.backup.json` tamper recovery) inside `guard-service`, resetting automatically on startup, integrity ticks, and watch reports once 6 hours elapse.
+  - Added `UnproductiveWatchAccumulator` in `guard-tray` (flushes every 5 s, on tab/video switch, and immediately on threshold crossing; clamps sleep spikes to 2 s; keeps tracking fullscreen videos via `last_seen_yt` title fallback). Blocks unproductive videos with the existing progressive Back → `Ctrl+W` → `WM_CLOSE` sequence only once the 40-minute limit is active.
+  - Updated GUI (`Overview` stat card + `YouTube AI` progress bar, reset countdown, Refresh button, `UNPRODUCTIVE` badge) and CLI (`status` watch summary + `UNPRODUCTIVE` verdict label).
+  - Added configurable `allow_languages` bypass (`Reason::AllowedLanguage`) in `catguard_core`, set `allow_languages: ["it"]` in `bundle.json` so confidently detected Italian videos skip translation and AI models completely, and added a shutdown flush for `UnproductiveWatchAccumulator` in `guard-tray`.
+- **SMTC playback tracking & GUI auto-refresh (`crates/tray`, `crates/gui`)**
+  - Switched unproductive watch-time tracking from foreground-only UIA polling to live **Windows SMTC** (`GlobalSystemMediaTransportControlsSessionManager`) playback status (`Playing` vs `Paused`) so paused videos never increment the counter, while actively playing unproductive videos keep counting even in fullscreen, PiP, or unfocused/background windows (and auto-pause via `TryPauseAsync` once the 40-minute limit hits).
+  - Seeded `yt_cache` from `ServiceStatus.youtube_recent_evals`, extended `YT_VERDICT_TTL_SECS` to 1 h (refreshing while playing), and shortened `YT_WATCH_FLUSH_SECS` to 3 s.
+  - Added silent 3 s auto-refresh on GUI `Overview` and `YouTube AI` pages so the watch timer updates live without clicking `Refresh`.
+- **Verification**
+  - `catguard_cli check-bundle`: `"status": "ok"`, `"verify_checksums": true`, `decision_threshold: 0.60`.
+  - `catguard_pipeline` tests: **36 passed, 0 failed** (`4` cli, `13` parity, `14` rules/preprocess, `5` translation/lang).
+  - Workspace tests (`cargo test --workspace --locked --offline`): **81 passed, 0 failed, 3 ignored** (`36` shared, `29` service + `2` ignored, `11` tray + `1` ignored, `3` gui, `2` watchdog).
+  - Release build (`cargo build --release --locked --offline --workspace`): **0 warnings** (32.83 s).

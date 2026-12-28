@@ -1,0 +1,34 @@
+[package]
+name = "catguard_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["mock-backend", "sqlite-cache"]
+mock-backend = []
+sqlite-cache = ["dep:rusqlite"]
+onnx = ["dep:ort"]
+litert = []
+lingua-detect = ["dep:lingua"]
+opus-mt = ["onnx"]
+lingua = ["dep:lingua"]
+
+[dependencies]
+chrono = { version = "0.4.46", features = ["serde"] }
+emojis = "0.9.1"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp"] }
+lingua = { version = "1.8.0", default-features = false, features = ["english", "spanish", "italian"], optional = true }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
+regex = "1.13.2"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+strsim = "0.11.1"
+thiserror = "2.0.24"
+tokenizers = { version = "1.0.0", default-features = false, features = ["wordpiece", "normalizers", "convert", "serialize"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+unicode-normalization = "=0.1.25"

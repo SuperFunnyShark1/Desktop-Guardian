@@ -69,6 +69,10 @@ param(
     [switch]$BlockTorInstallers,
     [int]$SteamCefPort = 8080,
     [switch]$DisableSteamCef,
+    [string]$BundleSourceDir = "",
+    [string]$OnnxRuntimeDll = "",
+    [switch]$DisableYoutubeGuard,
+    [switch]$LaunchTray,
     [switch]$Harden,
     [switch]$DryRun
 )
@@ -153,10 +157,48 @@ $DstWatchdog = Join-Path $InstallDir "guard-watchdog.exe"
 $DstClient = Join-Path $InstallDir "guard-client.exe"
 $DstTray = Join-Path $InstallDir "guard-tray.exe"
 $DstGui = Join-Path $InstallDir "guard-gui.exe"
+$DstBundleDir = Join-Path $InstallDir "catguard_bundle"
+$DstOnnxDll = Join-Path $InstallDir "onnxruntime.dll"
 $DstScriptsDir = Join-Path $InstallDir "scripts"
 $DstUninstall = Join-Path $DstScriptsDir "uninstall.ps1"
 $KeyPath = Join-Path $DataDir "guard.key"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
+
+# Resolve CatGuard bundle directory
+$ResolvedBundleDir = ""
+if (-not $DisableYoutubeGuard) {
+    $bundleCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($BundleSourceDir)) {
+        $bundleCandidates += $BundleSourceDir
+    }
+    $bundleCandidates += (Join-Path $SourceDir "catguard_bundle")
+    $bundleCandidates += (Join-Path $RepoRoot "catguard_pipeline\bundle")
+    foreach ($cand in $bundleCandidates) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath (Join-Path $cand "bundle.json"))) {
+            $ResolvedBundleDir = $cand
+            break
+        }
+    }
+}
+
+# Resolve full official Microsoft onnxruntime.dll (v1.20.1) locally.
+# Note: Edge/EdgeWebView's onnxruntime.dll strips GatherND(13)/NchwcConv kernels,
+# and System32's v1.17 rejects ONNX IR version 10 models.
+$OrtVersion = "1.20.1"
+$OrtZipUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$OrtVersion/onnxruntime-win-x64-$OrtVersion.zip"
+$OrtZipSha256 = "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581"
+$ResolvedOnnxDll = ""
+if (-not $DisableYoutubeGuard) {
+    if (-not [string]::IsNullOrWhiteSpace($OnnxRuntimeDll) -and (Test-Path -LiteralPath $OnnxRuntimeDll)) {
+        $ResolvedOnnxDll = $OnnxRuntimeDll
+    } elseif (Test-Path -LiteralPath (Join-Path $SourceDir "onnxruntime.dll")) {
+        $ResolvedOnnxDll = Join-Path $SourceDir "onnxruntime.dll"
+    } elseif (-not [string]::IsNullOrWhiteSpace($ResolvedBundleDir) -and (Test-Path -LiteralPath (Join-Path $ResolvedBundleDir "onnxruntime.dll"))) {
+        $ResolvedOnnxDll = Join-Path $ResolvedBundleDir "onnxruntime.dll"
+    } elseif (Test-Path -LiteralPath $DstOnnxDll) {
+        $ResolvedOnnxDll = $DstOnnxDll
+    }
+}
 
 $TrayRunCommand = "`"$DstTray`""
 if ($TrayRunCommand.Length -ge 260) {
@@ -184,6 +226,11 @@ if ($DisableSteamCef) {
     $ServiceArgs = "$ServiceArgs --no-steam-cef"
 } else {
     $ServiceArgs = "$ServiceArgs --steam-cef-port $SteamCefPort"
+}
+if ($DisableYoutubeGuard) {
+    $ServiceArgs = "$ServiceArgs --no-youtube-guard"
+} else {
+    $ServiceArgs = "$ServiceArgs --catguard-bundle `"$DstBundleDir`""
 }
 $ServiceBinPath = "`"$DstService`" $ServiceArgs"
 
@@ -247,6 +294,9 @@ function Assert-Administrator {
 
 if (-not $DryRun) {
     Assert-Administrator
+    if (Test-Path -LiteralPath $HardenedMarkerPath) {
+        throw "Existing hardened install detected (`"$HardenedMarkerPath`"). Complete the Uninstall challenge first (or see README.md Emergency Recovery) before reinstalling."
+    }
     foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient, $SrcTray, $SrcGui)) {
         if (-not (Test-Path -LiteralPath $bin)) {
             throw "Missing built binary: `"$bin`". Build first with 'cargo build --release --workspace'."
@@ -254,7 +304,7 @@ if (-not $DryRun) {
     }
 }
 
-Write-Host "Desktop Guardian Installer (Phase 7)"
+Write-Host "Desktop Guardian Installer (Phase 9)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Source dir:   `"$SourceDir`" [$SourceKind]"
 Write-Host "  Install dir:  `"$InstallDir`""
@@ -265,8 +315,37 @@ Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceG
 Write-Host "  Tor ports:    $(if ($BlockTorPorts) { 'ENABLED (outbound TCP 9001, 9030 blocked)' } else { 'DISABLED (pass -BlockTorPorts to enable)' })"
 Write-Host "  Tor install:  $(if ($BlockTorInstallers) { 'ENABLED (--block-tor-installers)' } else { 'DISABLED (pass -BlockTorInstallers to enable)' })"
 Write-Host "  Steam CEF:    $(if ($DisableSteamCef) { 'DISABLED (--no-steam-cef)' } else { "ENABLED (loopback port $SteamCefPort; restart Steam after install)" })"
+$OrtDisplay = if ($ResolvedOnnxDll) { $ResolvedOnnxDll } else { "download official v$OrtVersion" }
+$YtDisplay = if ($DisableYoutubeGuard) {
+    "DISABLED (--no-youtube-guard)"
+} elseif (-not [string]::IsNullOrWhiteSpace($ResolvedBundleDir)) {
+    "ENABLED (bundle='$ResolvedBundleDir', ort='$OrtDisplay')"
+} else {
+    "ENABLED (WARNING: bundle.json not found; copy models into catguard_bundle)"
+}
+Write-Host "  YouTube AI:   $YtDisplay"
+Write-Host "  Launch tray:  $LaunchTray"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
+
+# Stop any running non-hardened instances before replacing binaries
+Invoke-Step `
+    -Description "Stop existing Desktop Guardian processes/services before updating binaries" `
+    -DisplayCommands @(
+        "sc.exe stop `"$WatchdogName`" (if running)",
+        "sc.exe stop `"$ServiceName`" (if running)",
+        "Get-Process -Name 'guard-gui','guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force"
+    ) `
+    -Action {
+        foreach ($svc in @($WatchdogName, $ServiceName)) {
+            & sc.exe query $svc *> $null
+            if ($LASTEXITCODE -eq 0) {
+                & sc.exe stop $svc *> $null
+            }
+        }
+        Get-Process -Name "guard-gui", "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
 
 Invoke-Step `
     -Description "Ensure install, scripts, and data directories exist" `
@@ -297,6 +376,84 @@ Invoke-Step `
             Copy-Item -Force -LiteralPath $SrcUninstall -Destination $DstUninstall
         }
     }
+
+if (-not $DisableYoutubeGuard) {
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedBundleDir)) {
+        Invoke-Step `
+            -Description "Copy CatGuard AI model bundle to `"$DstBundleDir`"" `
+            -DisplayCommands @(
+                "New-Item -ItemType Directory -Force -Path `"$DstBundleDir`"",
+                "Copy-Item -Force `"$ResolvedBundleDir\*`" -Destination `"$DstBundleDir`""
+            ) `
+            -Action {
+                New-Item -ItemType Directory -Force -Path $DstBundleDir | Out-Null
+                foreach ($name in @("bundle.json", "rules.toml", "tokenizer.json", "thumbnail_cnn.onnx", "text_encoder.onnx")) {
+                    $srcFile = Join-Path $ResolvedBundleDir $name
+                    if (Test-Path -LiteralPath $srcFile) {
+                        Copy-Item -Force -LiteralPath $srcFile -Destination (Join-Path $DstBundleDir $name)
+                    }
+                }
+                foreach ($pair in @("es_en", "it_en")) {
+                    $srcPairDir = Join-Path $ResolvedBundleDir "translation\$pair"
+                    if (Test-Path -LiteralPath $srcPairDir) {
+                        $dstPairDir = Join-Path $DstBundleDir "translation\$pair"
+                        New-Item -ItemType Directory -Force -Path $dstPairDir | Out-Null
+                        foreach ($tf in @("encoder_model.onnx", "decoder_model.onnx", "decoder_with_past_model.onnx", "opus_config.json", "source_unigram.json", "target_vocab.json")) {
+                            $srcTf = Join-Path $srcPairDir $tf
+                            if (Test-Path -LiteralPath $srcTf) {
+                                Copy-Item -Force -LiteralPath $srcTf -Destination (Join-Path $dstPairDir $tf)
+                            }
+                        }
+                    }
+                }
+            }
+    } else {
+        Write-Warning "CatGuard bundle.json not found. Place bundle files (including .onnx models) in `"$DstBundleDir`" or pass -BundleSourceDir."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedOnnxDll)) {
+        if ($ResolvedOnnxDll -ne $DstOnnxDll) {
+            Invoke-Step `
+                -Description "Copy full Microsoft onnxruntime.dll (IR 10+ compatible) beside guard-service.exe" `
+                -DisplayCommands @("Copy-Item -Force `"$ResolvedOnnxDll`" -Destination `"$DstOnnxDll`"") `
+                -Action {
+                    Copy-Item -Force -LiteralPath $ResolvedOnnxDll -Destination $DstOnnxDll
+                }
+        }
+    } else {
+        Invoke-Step `
+            -Description "Download official full Microsoft onnxruntime.dll v$OrtVersion (SHA-256 verified)" `
+            -DisplayCommands @(
+                "Invoke-WebRequest -Uri `"$OrtZipUrl`" -OutFile `"%TEMP%\onnxruntime-win-x64-$OrtVersion.zip`"",
+                "Verify SHA-256 == $OrtZipSha256",
+                "Extract onnxruntime-win-x64-$OrtVersion\lib\onnxruntime.dll -> `"$DstOnnxDll`""
+            ) `
+            -Action {
+                $tmpDir = Join-Path $env:TEMP "desktop-guardian-ort-$OrtVersion"
+                $zipPath = Join-Path $tmpDir "onnxruntime-win-x64-$OrtVersion.zip"
+                $extractDir = Join-Path $tmpDir "extract"
+                if (Test-Path -LiteralPath $tmpDir) { Remove-Item -Recurse -Force -LiteralPath $tmpDir }
+                New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+                try {
+                    Invoke-WebRequest -Uri $OrtZipUrl -OutFile $zipPath -UseBasicParsing
+                    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+                    if ($actualHash -ne $OrtZipSha256) {
+                        throw "onnxruntime.dll SHA-256 mismatch! Expected $OrtZipSha256, got $actualHash."
+                    }
+                    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+                    $srcDll = Join-Path $extractDir "onnxruntime-win-x64-$OrtVersion\lib\onnxruntime.dll"
+                    if (-not (Test-Path -LiteralPath $srcDll)) {
+                        throw "Extracted onnxruntime.dll not found at `"$srcDll`""
+                    }
+                    Copy-Item -Force -LiteralPath $srcDll -Destination $DstOnnxDll
+                } finally {
+                    if (Test-Path -LiteralPath $tmpDir) {
+                        Remove-Item -Recurse -Force -LiteralPath $tmpDir -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+    }
+}
 
 Invoke-Step `
     -Description "Generate random 256-bit HMAC key if missing (never hardcoded or committed)" `
@@ -451,6 +608,17 @@ if ($Start) {
         -Action {
             Invoke-Sc -Arguments @("start", $ServiceName)
             Invoke-Sc -Arguments @("start", $WatchdogName)
+        }
+}
+
+if ($LaunchTray) {
+    Invoke-Step `
+        -Description "Launch guard-tray.exe so the taskbar icon appears immediately" `
+        -DisplayCommands @("Start-Process -FilePath `"$DstTray`"") `
+        -Action {
+            if (Test-Path -LiteralPath $DstTray) {
+                Start-Process -FilePath $DstTray
+            }
         }
 }
 

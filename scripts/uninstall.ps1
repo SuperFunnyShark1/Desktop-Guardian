@@ -156,7 +156,7 @@ function Assert-Administrator {
     }
 }
 
-Write-Host "Desktop Guardian Uninstaller (Phase 7)"
+Write-Host "Desktop Guardian Uninstaller (Phase 9)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
 Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"

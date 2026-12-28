@@ -1,0 +1,81 @@
+{
+    "bundle_version":  "1.0.0",
+    "positive_class":  "unproductive",
+    "verify_checksums":  true,
+    "files":  {
+                  "tokenizer.json":  "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+                  "thumbnail_cnn.onnx":  "3ba9f9c459b00635129c7da73794874af2e4212e22269ec18c13a7af3ed4829e",
+                  "text_encoder.onnx":  "9610e0e5e10bf09524143045232179113ff4c22dbc3a70651e6b44c4fbfd5cbf",
+                  "rules.toml":  "1564ab80f19818fa045050216d4a61b595be4ab0f35c2d0e57d06f35de324b0f"
+              },
+    "preprocessing":  {
+                          "max_seq_len":  128,
+                          "resize_mode":  "letterbox",
+                          "image_size":  224,
+                          "pad_rgb":  [
+                                          128,
+                                          128,
+                                          128
+                                      ],
+                          "imagenet_mean":  [
+                                                0.485,
+                                                0.456,
+                                                0.406
+                                            ],
+                          "imagenet_std":  [
+                                               0.229,
+                                               0.224,
+                                               0.225
+                                           ],
+                          "image_layout":  "nchw",
+                          "max_unk_ratio":  0.25,
+                          "allowlist_description_sentences":  2,
+                          "hashtag_wall_min_run":  3
+                      },
+    "fusion":  {
+                   "mode":  "late_logit",
+                   "w_vis":  0.34480607509613037,
+                   "w_text":  0.9526761174201965,
+                   "b":  0.2926383316516876,
+                   "w_text_only":  1.0287315845489502,
+                   "b_text_only":  0.2712692320346832,
+                   "w_vis_only":  0.711715579032898,
+                   "b_vis_only":  -0.18274661898612976,
+                   "w_curr":  0.3,
+                   "decision_threshold":  0.60,
+                   "max_soft_boost":  2.0,
+                   "translated_decision_threshold":  null
+               },
+    "runtime":  {
+                    "context_sample_count":  10,
+                    "cache_ttl_secs":  604800,
+                    "metadata_retry_delay_ms":  300,
+                    "abort_on_channel_list_failure":  true,
+                    "short_max_duration_sec":  60
+                },
+    "translation":  {
+                        "enabled":  true,
+                        "provider":  "opus_mt",
+                        "models_dir":  "translation",
+                        "target_languages":  [
+                                                 "es",
+                                                 "it"
+                                             ],
+                        "allow_languages":  [
+                                                "it"
+                                            ],
+                        "min_chars":  12,
+                        "min_alpha_words":  3,
+                        "min_confidence":  0.7,
+                        "min_margin_over_english":  0.15,
+                        "low_accuracy_mode":  false,
+                        "max_translate_chars":  400,
+                        "translate_description_sentences":  2,
+                        "translate_channel_context":  true,
+                        "intra_op_threads":  2,
+                        "keep_loaded":  true,
+                        "max_new_tokens":  128,
+                        "repeat_stop_count":  6,
+                        "verify_checksums":  true
+                    }
+}

@@ -26,3 +26,17 @@ stand-down.json
 blocklist.local.json
 *.backup.json
 *.bak
+
+# CatGuard AI model binaries, native runtime DLLs, caches, and logs
+*.onnx
+onnxruntime.dll
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+overrides.jsonl
+catguard_overrides.jsonl
+catguard_pipeline/bundle_backup_*/
+dist/
+*.log
+*.log.1

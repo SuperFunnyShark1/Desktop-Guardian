@@ -12,7 +12,9 @@ path = "src/main.rs"
 shared.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+catguard_core = { path = "../../catguard_pipeline/catguard_core", default-features = false, features = ["onnx", "sqlite-cache", "lingua-detect", "opus-mt"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Networking_WinHttp"] }

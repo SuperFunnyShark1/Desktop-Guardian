@@ -8,7 +8,9 @@ use shared::domain::{generate_tld_variants, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
+use shared::schema::unix_now_secs;
 use shared::url_path::STEAM_URL_PATH_PRESET;
+use shared::youtube::{parse_youtube_video_id_or_url, YoutubeBudgetStatus};
 
 enum Command {
     Status,
@@ -30,6 +32,8 @@ enum Command {
     UrlBlockAdd(String),
     UrlBlockRemove(String),
     UrlBlockPreset(String),
+    YoutubeCheck(String),
+    YoutubeGuardSet(bool),
     Pause(u32),
     UninstallToken,
 }
@@ -148,6 +152,22 @@ fn parse_args() -> Result<(String, Command), String> {
                 other => return Err(format!("unknown url-block subcommand: {other}")),
             }
         }
+        "youtube-check" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client youtube-check <url-or-video-id>".to_string());
+            }
+            Command::YoutubeCheck(positional[1].clone())
+        }
+        "youtube-guard" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client youtube-guard <enable|disable>".to_string());
+            }
+            match positional[1].as_str() {
+                "enable" => Command::YoutubeGuardSet(true),
+                "disable" => Command::YoutubeGuardSet(false),
+                other => return Err(format!("unknown youtube-guard subcommand: {other}")),
+            }
+        }
         "pause" => {
             if positional.len() != 2 {
                 return Err("usage: guard-client pause <minutes>".to_string());
@@ -180,6 +200,8 @@ fn print_usage() {
     println!("  guard-client [--pipe <name>] url-block add <host/path>");
     println!("  guard-client [--pipe <name>] url-block remove <host/path>");
     println!("  guard-client [--pipe <name>] url-block preset steam");
+    println!("  guard-client [--pipe <name>] youtube-check <url-or-video-id>");
+    println!("  guard-client [--pipe <name>] youtube-guard <enable|disable>");
     println!("  guard-client [--pipe <name>] pause <minutes>");
     println!("  guard-client [--pipe <name>] uninstall-token");
 }
@@ -305,6 +327,31 @@ fn main() {
                         st.steam_cef_port,
                         st.steam_cef_reachable,
                         st.steam_cef_redirects
+                    );
+                }
+                if !st.youtube_guard_status.is_empty() {
+                    println!(
+                        "YouTube AI Guard:  {} (enabled={}, ready={}, checked={}, unproductive={}, allowed={}, errors={})",
+                        st.youtube_guard_status,
+                        st.youtube_guard_enabled,
+                        st.youtube_guard_ready,
+                        st.youtube_guard_checked,
+                        st.youtube_guard_blocked,
+                        st.youtube_guard_allowed,
+                        st.youtube_guard_errors
+                    );
+                    let (used, blocking, rem) = st.youtube_budget.effective_at(unix_now_secs());
+                    let reset_info = match rem {
+                        Some(r) => format!(
+                            "resets in {}",
+                            YoutubeBudgetStatus::format_duration_hh_mm(r)
+                        ),
+                        None => "idle, window=6h".to_string(),
+                    };
+                    println!(
+                        "YouTube Watch:     {} / {} (blocking_active={blocking}, {reset_info})",
+                        YoutubeBudgetStatus::format_duration_mm_ss(used),
+                        YoutubeBudgetStatus::format_duration_mm_ss(st.youtube_budget.limit_secs)
                     );
                 }
                 if !st.process_enforcer_status.is_empty() {
@@ -656,6 +703,61 @@ fn main() {
             }
             println!("Note: verify Vivaldi URLBlocklist support at vivaldi://policy");
             Ok(Ok(()))
+        }
+        Command::YoutubeCheck(raw) => match parse_youtube_video_id_or_url(&raw) {
+            Ok(video_id) => call_pipe(&pipe_name, Request::EvaluateYoutubeVideo { video_id }).map(
+                |resp| match resp {
+                    Response::YoutubeVerdict(rec) => {
+                        let verdict = if rec.block { "UNPRODUCTIVE" } else { "ALLOW" };
+                        println!("Verdict:  {verdict} ({})", rec.video_id);
+                        if let Some(title) = &rec.title {
+                            println!("Title:    {title}");
+                        }
+                        if let Some(ch) = &rec.channel_name {
+                            println!("Channel:  {ch}");
+                        }
+                        if let Some(p) = rec.prob_percent() {
+                            println!("Prob:     {p:.2}% unproductive");
+                        }
+                        println!("Reason:   {}", rec.reason);
+                        println!("Cached:   {}", rec.cached);
+                        if let Some(code) = rec.error_code {
+                            println!(
+                                "Error:    [{code}] {}",
+                                rec.error_message.as_deref().unwrap_or("")
+                            );
+                        } else if let Some(msg) = &rec.error_message {
+                            println!("Note:     {msg}");
+                        }
+                        Ok(())
+                    }
+                    Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                    other => Err(format!("unexpected response: {other:?}")),
+                },
+            ),
+            Err(msg) => Ok(Err(msg)),
+        },
+        Command::YoutubeGuardSet(enabled) => {
+            let token_res = if enabled {
+                Ok(None)
+            } else {
+                obtain_unlock_token(&pipe_name, ProtectedAction::DisableYoutubeGuard).map(Some)
+            };
+            token_res
+                .and_then(|token| {
+                    call_pipe(&pipe_name, Request::SetYoutubeGuardEnabled { enabled, token })
+                })
+                .map(|resp| match resp {
+                    Response::YoutubeGuardUpdated { enabled } => {
+                        println!(
+                            "YouTube AI Guard is now {}.",
+                            if enabled { "ENABLED" } else { "DISABLED" }
+                        );
+                        Ok(())
+                    }
+                    Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                    other => Err(format!("unexpected response: {other:?}")),
+                })
         }
         Command::Pause(minutes) => obtain_unlock_token(&pipe_name, ProtectedAction::Pause { minutes })
             .and_then(|token| call_pipe(&pipe_name, Request::Pause { minutes, token }))

@@ -8,6 +8,7 @@ members = [
     "crates/tray",
     "crates/gui",
 ]
+exclude = ["catguard_pipeline"]
 
 [workspace.package]
 version = "0.1.0"

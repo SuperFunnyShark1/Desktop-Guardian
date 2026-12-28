@@ -13,37 +13,56 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 - **Challenge-gated actions:** Adding domains requires no challenge; removing domains, pausing protection, and uninstalling require passing a timed challenge stored in the portable `challenges/` folder (embedded at compile time via `include_str!`).
 - **System tray launcher & Steam-inspired dark dashboard:** Ultra-light `guard-tray.exe` stays in the taskbar (`HKLM\...\Run`). Left-click launches or focuses `guard-gui.exe` (dark sidebar dashboard with Overview, Add Domain, Blocked Sites, Pause, Uninstall, and an anti-copy-paste Challenge view). Right-click opens a tiny 2-item menu (`Open Desktop Guardian`, `Quit Tray`).
 - **Steam watcher:** Detects `steam.exe` through a pluggable `SteamPolicyCheck` hook without inventing undocumented `localconfig.vdf` keys.
+- **YouTube AI Productivity Guard (CatGuard):** Directly links `catguard_core` (`onnx` + `sqlite-cache`) inside `guard-service.exe` using `MobileNetV3-Small` (`thumbnail_cnn.onnx`), `all-MiniLM-L6-v2` (`text_encoder.onnx`), `rules.toml`, and a 7-day SQLite channel score cache. Whenever a YouTube video opens in a supported browser, `guard-tray.exe` sends the 11-char video ID to the AI pipeline; unproductive videos trigger progressive blocking (**Browser Back** → **Ctrl+W tab close** → `WM_CLOSE` fallback).
 
 ## Architecture
 
 | Component | Role | Runs As |
 | --- | --- | --- |
-| `guard-service.exe` | Enforces `hosts`, DoH policies, integrity loop, Steam watcher, and Named Pipe IPC server | `LocalSystem` Windows Service |
+| `guard-service.exe` | Enforces `hosts`, DoH policies, integrity loop, Steam watcher, CatGuard YouTube AI pipeline, and Named Pipe IPC server | `LocalSystem` Windows Service |
 | `guard-watchdog.exe` | Monitors `DesktopGuardianService` and restarts it unless an HMAC-signed stand-down state is active | `LocalSystem` Windows Service |
-| `guard-client.exe` | Lightweight CLI for `status`, `add`, `import-list`, `remove`, `keywords`, `add-keyword`, `remove-keyword`, `pause`, and `uninstall-token` | Standard / interactive user |
-| `guard-tray.exe` | Ultra-light taskbar launcher + Session 1 UIA browser keyword watcher (no `WH_KEYBOARD_LL`; left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
+| `guard-client.exe` | Lightweight CLI for `status`, `add`, `import-list`, `remove`, `keywords`, `add-keyword`, `remove-keyword`, `url-block`, `youtube-check`, `youtube-guard`, `pause`, and `uninstall-token` | Standard / interactive user |
+| `guard-tray.exe` | Ultra-light taskbar launcher + Session 1 UIA browser keyword & YouTube video watcher (no `WH_KEYBOARD_LL`; left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
 | `guard-gui.exe` | On-demand Steam-inspired dark dashboard (`eframe`/`egui` `glow`, exits on close) | Interactive user (on demand) |
 
 ```text
 Desktop-Guardian/
 ├── Cargo.toml
+├── install.bat          # Double-click one-click installer (auto-elevates, builds if needed)
 ├── assets/              # App icon assets (multi-res .ico, 256px .png, 32px/64px .rgba, source JPEG)
+├── catguard_pipeline/   # Standalone CatGuard AI pipeline workspace (linked by guard-service)
+│   ├── catguard_core/   # Decision orchestrator, rules, preprocessing, ONNX & SQLite cache
+│   ├── catguard_cli/    # Standalone CLI for bundle/rule testing
+│   └── bundle/          # bundle.json, rules.toml, tokenizer.json (+ local ignored *.onnx models)
 ├── challenges/          # Portable challenge JSON schema (reusable in Android/other apps)
 │   ├── challenges.json
 │   └── README.md
 ├── crates/
-│   ├── shared/          # Domain normalizer, hosts patcher, HMAC, Challenge bank, IPC & pipe SDDL
-│   ├── service/         # guard-service.exe
+│   ├── shared/          # Domain normalizer, hosts patcher, HMAC, Challenge bank, YouTube URL parser, IPC & pipe SDDL
+│   ├── service/         # guard-service.exe (+ WinHTTP YouTube fetcher & ONNX engine)
 │   ├── watchdog/        # guard-watchdog.exe
 │   ├── client/          # guard-client.exe
-│   ├── tray/            # guard-tray.exe (lightweight launcher)
+│   ├── tray/            # guard-tray.exe (lightweight launcher + browser/YouTube watcher)
 │   └── gui/             # guard-gui.exe (Steam-inspired dark dashboard)
 ├── scripts/
-│   ├── install.ps1      # Supports -DryRun, -Enforce, -Start, -SourceDir, -EnableSafeDns, -EnableSafeSearch, -Harden
+│   ├── install.ps1      # Supports -DryRun, -Enforce, -Start, -EnableSafeDns, -EnableSafeSearch, -LaunchTray, -Harden
 │   └── uninstall.ps1    # Supports -DryRun, HMAC stand-down check, -RemoveSafeDns, full cleanup
 └── .github/workflows/
     └── release.yml      # Builds Windows x64 release zip + SHA256SUMS.txt on v* tags
 ```
+
+## One-Click Installer (`install.bat`)
+
+Double-click **`install.bat`** in the repository root (or inside an extracted release zip):
+
+1. Automatically requests Administrator elevation (UAC).
+2. If running from source and release executables are missing, loads Visual Studio Build Tools (`vcvars64.bat` via `vswhere.exe`) and runs `cargo build --release --workspace`.
+3. Prompts you to pick an install profile:
+   - `[1]` **Standard Install** *(default)* — `-Enforce -Start -EnableSafeSearch -LaunchTray`
+   - `[2]` **Standard + Safe DNS** — adds `-EnableSafeDns` (CleanBrowsing Adult Filter)
+   - `[3]` **Full Hardened Install** — adds `-EnableSafeDns -Harden` (read **Emergency Recovery** first)
+   - `[4]` **Dry-Run Preview** — shows commands without modifying your PC
+4. Copies binaries, `catguard_bundle/`, and the full official Microsoft `onnxruntime.dll` v1.20.1 (downloaded with SHA-256 verification if not already present locally), starts both services, and launches `guard-tray.exe`.
 
 ## Quick Install on Any Windows 11 PC
 
@@ -165,6 +184,27 @@ Manage URL-path rules from the **URL Paths** page in `guard-gui.exe` or via CLI:
 `guard-tray.exe` polls every ~500 ms **only** when the active foreground window belongs to a known browser executable (`chrome.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `firefox.exe`, `opera.exe`). It reads the address bar via Windows UI Automation (`IUIAutomation`, falling back to `GetWindowTextW`)—it does **not** install a global keyboard hook (`WH_KEYBOARD_LL`), avoiding keylogger-like AV/anti-cheat heuristics.
 
 When an HMAC-protected keyword matches (ASCII word-boundary, case-insensitive) while protection is active, it posts `WM_CLOSE` to that browser window (2.5 s per-HWND cooldown) and logs the event to `%TEMP%\guard-tray.log`. Non-browser windows (VS Code, PowerShell, `guard-gui.exe`) are never closed. Manage keywords via the **Keywords** sidebar page in `guard-gui.exe` or CLI (adding requires no challenge; removing requires passing the challenge). When protection is active, **Quit Tray** routes through `guard-gui.exe --quit-tray` and requires the challenge before exiting.
+
+### YouTube AI Productivity Guard (`catguard_pipeline`)
+
+Desktop Guardian integrates `catguard_core` (ONNX Runtime + SQLite 7-day channel score cache) directly into `guard-service.exe`:
+
+1. **Detection (`guard-tray.exe`):** Uses the same Session 1 UIA address-bar reader to detect YouTube video URLs (`youtube.com/watch?v=...`, `/shorts/...`, `/live/...`, `/embed/...`, `youtu.be/...`) in supported browsers and sends the 11-char video ID to `guard-service.exe` on a background thread.
+2. **AI evaluation (`guard-service.exe`):** Initializes asynchronously after SCM startup so service start never stalls while SHA-256 checking the models. Fetches video metadata (`/watch?v=…&hl=en`), public channel RSS (`/feeds/videos.xml?channel_id=…`), and thumbnails (`i.ytimg.com`) over Windows native **WinHTTP**, runs pre-translation multilingual Tier-1 safety/utility rules (`rules.toml`), detects language with compact `lingua` (`en`/`es`/`it` only), translates **Spanish/Italian → English** locally with lazy-loaded quantized **Opus-MT** ONNX models (`catguard_bundle/translation/{es_en,it_en}/`), re-runs Tier-1 rules on translated English text, scores thumbnail (`MobileNetV3-Small`, `pixel_values`) + text (`all-MiniLM-L6-v2`, `input_ids` / `attention_mask` / `token_type_ids`), fuses logits, caches channel context in `catguard_cache.sqlite`, and returns `ALLOW` / `BLOCK`. Translation and pipeline errors fail safe (never aborting classification).
+3. **Progressive blocking (`guard-tray.exe`):** When a video is classified as unproductive:
+   - First sends **Browser Back** (`WM_APPCOMMAND` / `APPCOMMAND_BROWSER_BACKWARD`) so other tabs stay open.
+   - If the same video stays open in the foreground window after `1.2 s` (e.g., opened in a new tab), sends **Ctrl+W** (skipped if Shift/Alt is held).
+   - If still open after another `2.0 s`, falls back to `WM_CLOSE`.
+4. **ONNX Runtime compatibility:** Both exported `.onnx` models use ONNX IR version 10 (PyTorch 2.16). Windows' `System32\onnxruntime.dll` (v1.17) rejects IR 10, and Edge WebView2's `onnxruntime.dll` strips CPU kernels including `GatherND(13)` and `NchwcConv`. `scripts/install.ps1` copies a local full `onnxruntime.dll` (or downloads official Microsoft `onnxruntime-win-x64-1.20.1.zip` with pinned SHA-256 verification) beside `guard-service.exe`. `resolve_onnxruntime_dll` checks `--onnxruntime-dll` / `ORT_DYLIB_PATH`, `<exe_dir>`, `<bundle_dir>`, and `<data_dir>` only.
+5. **Models & `.gitignore`:** Binary model weights (`*.onnx`), `onnxruntime.dll`, `*.sqlite`, and `catguard_pipeline/bundle_backup_*/` are ignored in Git—keep them local in `catguard_pipeline/bundle/` (or `C:\Program Files\Desktop Guardian\catguard_bundle\`).
+
+Manage or test YouTube AI Guard from the **YouTube AI** sidebar page in `guard-gui.exe` or via CLI:
+
+```powershell
+& "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-check "https://www.youtube.com/watch?v=aircAruvnKk"
+& "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-guard enable
+& "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-guard disable   # requires challenge
+```
 
 ## Everyday Usage
 

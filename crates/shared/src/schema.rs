@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -22,6 +26,8 @@ pub struct BlocklistConfig {
     pub blocked_processes: Vec<String>,
     #[serde(default)]
     pub blocked_url_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub youtube_guard_enabled: bool,
     pub paused_until: Option<u64>,
     pub updated_at: u64,
 }
@@ -37,6 +43,7 @@ impl Default for BlocklistConfig {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            youtube_guard_enabled: true,
             paused_until: None,
             updated_at: unix_now_secs(),
         }

@@ -1,0 +1,19 @@
+{
+  "model_name": "Helsinki-NLP/opus-mt-it-en",
+  "decoder_start_token_id": 80378,
+  "eos_token_id": 0,
+  "pad_token_id": 80378,
+  "unk_token_id": 1,
+  "vocab_size": 80379,
+  "max_source_tokens": 512,
+  "max_new_tokens": 128,
+  "quantized": true,
+  "num_layers": 6,
+  "sha256": {
+    "encoder_model.onnx": "913e0b42e5657055c9f29eacceb1787f40e7cc7ddb3e855914de065f40d1b34b",
+    "decoder_model.onnx": "540c24029aa74d9ea04171acfcc3c01389ca4e2431a7f9a267a058f04327a391",
+    "decoder_with_past_model.onnx": "5fd6516ac2d013100011c84d37305e1e0749e7553222024f41e598bc6d591ad6",
+    "source_unigram.json": "e06a81feb0174a06c3f6af756ac087b093099e88520c3111e94f66804eba572b",
+    "target_vocab.json": "40839b52008888ff992bd7d248549966ea9a3176a383b2b278e090446af76426"
+  }
+}

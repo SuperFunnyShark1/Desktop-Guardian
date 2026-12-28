@@ -1,0 +1,537 @@
+use serde::{Deserialize, Serialize};
+
+pub const YOUTUBE_VIDEO_ID_LEN: usize = 11;
+pub const DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS: u64 = 40 * 60; // 40 minutes
+pub const DEFAULT_YT_BUDGET_WINDOW_SECS: u64 = 6 * 60 * 60; // 6 hours
+pub const YT_BUDGET_SCHEMA_VERSION: u32 = 1;
+pub const MAX_WATCH_DELTA_SECS_PER_CALL: u64 = 60;
+
+const YOUTUBE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+];
+
+/// Returns `true` if `id` is a valid 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
+pub fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == YOUTUBE_VIDEO_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts an 11-character YouTube video ID from a browser address-bar URL.
+///
+/// Accepts optional `http://` / `https://` schemes and supports:
+/// - `youtube.com/watch?v=<id>` (and `www.`, `m.`, `music.`, `youtube-nocookie.com`)
+/// - `youtube.com/shorts/<id>`, `/live/<id>`, `/embed/<id>`
+/// - `youtu.be/<id>`
+///
+/// Returns `None` for non-video YouTube pages (`/`, `/results`, `/feed/*`, `/@channel`,
+/// `/playlist?list=...`) and non-YouTube domains.
+pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    let mut s = raw_url.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    if let Some(pos) = s.find("://") {
+        let scheme = &s[..pos];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        s = &s[pos + 3..];
+    }
+
+    // Strip fragment before parsing path/query
+    if let Some(pos) = s.find('#') {
+        s = &s[..pos];
+    }
+
+    let (authority, rest) = match s.find(['/', '?']) {
+        Some(pos) => (&s[..pos], &s[pos..]),
+        None => (s, ""),
+    };
+
+    let host_part = match authority.rfind('@') {
+        Some(pos) => &authority[pos + 1..],
+        None => authority,
+    };
+
+    let host_no_port = if host_part.starts_with('[') || host_part.contains(']') {
+        return None;
+    } else if let Some(pos) = host_part.rfind(':') {
+        let port = &host_part[pos + 1..];
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            &host_part[..pos]
+        } else {
+            host_part
+        }
+    } else {
+        host_part
+    };
+
+    let host = host_no_port.trim_end_matches('.').to_ascii_lowercase();
+
+    let (path, query) = match rest.find('?') {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, ""),
+    };
+
+    if host == "youtu.be" {
+        let seg = path.trim_start_matches('/').split('/').next()?;
+        return is_valid_youtube_video_id(seg).then(|| seg.to_string());
+    }
+
+    if !YOUTUBE_HOSTS.iter().any(|h| *h == host) {
+        return None;
+    }
+
+    let trimmed_path = path.trim_end_matches('/');
+    if trimmed_path.eq_ignore_ascii_case("/watch") {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "v" {
+                    let id = v.trim();
+                    if is_valid_youtube_video_id(id) {
+                        return Some(id.to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+        return None;
+    }
+
+    for prefix in ["/shorts/", "/live/", "/embed/"] {
+        if path.len() > prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let seg = path[prefix.len()..].split('/').next()?;
+            return is_valid_youtube_video_id(seg).then(|| seg.to_string());
+        }
+    }
+
+    None
+}
+
+/// Accepts either a full/bare YouTube video URL or a bare 11-character video ID.
+pub fn parse_youtube_video_id_or_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if is_valid_youtube_video_id(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    extract_youtube_video_id(trimmed).ok_or_else(|| {
+        format!("'{trimmed}' is not a valid YouTube video URL or 11-character video ID")
+    })
+}
+
+/// Verdict record produced by the CatGuard YouTube AI pipeline.
+///
+/// Stores probability in basis points (`0..=10000`) so the struct remains `Eq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YoutubeEvalRecord {
+    pub video_id: String,
+    pub block: bool,
+    pub reason: String,
+    #[serde(default)]
+    pub final_prob_bps: Option<u16>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub error_code: Option<u32>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    pub evaluated_at: u64,
+}
+
+impl YoutubeEvalRecord {
+    /// Returns the unproductive probability as a percentage in `[0.0, 100.0]`.
+    pub fn prob_percent(&self) -> Option<f32> {
+        self.final_prob_bps.map(|bps| bps as f32 / 100.0)
+    }
+}
+
+/// Persisted (HMAC-protected) counter tracking unproductive YouTube watch time
+/// inside a rolling reset window (default: 40 minutes allowed every 6 hours).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YoutubeWatchBudget {
+    #[serde(default = "default_budget_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub window_started_at: Option<u64>,
+    #[serde(default)]
+    pub used_secs: u64,
+    #[serde(default = "default_yt_limit_secs")]
+    pub limit_secs: u64,
+    #[serde(default = "default_yt_window_secs")]
+    pub window_secs: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_budget_schema_version() -> u32 {
+    YT_BUDGET_SCHEMA_VERSION
+}
+
+fn default_yt_limit_secs() -> u64 {
+    DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS
+}
+
+fn default_yt_window_secs() -> u64 {
+    DEFAULT_YT_BUDGET_WINDOW_SECS
+}
+
+impl Default for YoutubeWatchBudget {
+    fn default() -> Self {
+        Self {
+            schema_version: YT_BUDGET_SCHEMA_VERSION,
+            window_started_at: None,
+            used_secs: 0,
+            limit_secs: DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS,
+            window_secs: DEFAULT_YT_BUDGET_WINDOW_SECS,
+            updated_at: 0,
+        }
+    }
+}
+
+impl YoutubeWatchBudget {
+    /// Ensures policy limits remain aligned with the compiled defaults.
+    pub fn normalize_policy(&mut self) {
+        self.schema_version = YT_BUDGET_SCHEMA_VERSION;
+        self.limit_secs = DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS;
+        self.window_secs = DEFAULT_YT_BUDGET_WINDOW_SECS;
+        if self.used_secs > self.limit_secs {
+            self.used_secs = self.limit_secs;
+        }
+    }
+
+    /// Resets the counter if the active window has expired (`elapsed >= window_secs`).
+    /// Returns `true` if a reset occurred.
+    pub fn refresh_window(&mut self, now: u64) -> bool {
+        let Some(start) = self.window_started_at else {
+            return false;
+        };
+        if now.saturating_sub(start) >= self.window_secs {
+            self.window_started_at = None;
+            self.used_secs = 0;
+            self.updated_at = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Adds `delta_secs` of unproductive watch time (clamped to `MAX_WATCH_DELTA_SECS_PER_CALL`).
+    /// Starts a new window on first watch time after reset. Returns `true` if state changed.
+    pub fn record_watch_secs(&mut self, delta_secs: u64, now: u64) -> bool {
+        let mut changed = self.refresh_window(now);
+        let clamped = delta_secs.min(MAX_WATCH_DELTA_SECS_PER_CALL);
+        if clamped == 0 {
+            return changed;
+        }
+        if self.window_started_at.is_none() {
+            self.window_started_at = Some(now);
+            changed = true;
+        }
+        let next = self.used_secs.saturating_add(clamped).min(self.limit_secs);
+        if next != self.used_secs {
+            self.used_secs = next;
+            changed = true;
+        }
+        if changed {
+            self.updated_at = now;
+        }
+        changed
+    }
+
+    /// Computes a read-only status snapshot evaluated at `now`.
+    pub fn status_at(&self, now: u64) -> YoutubeBudgetStatus {
+        let active = match self.window_started_at {
+            Some(start) if now.saturating_sub(start) < self.window_secs => Some(start),
+            _ => None,
+        };
+        match active {
+            Some(start) => {
+                let used = self.used_secs.min(self.limit_secs);
+                let resets_at = start.saturating_add(self.window_secs);
+                YoutubeBudgetStatus {
+                    used_secs: used,
+                    limit_secs: self.limit_secs,
+                    window_secs: self.window_secs,
+                    window_started_at: Some(start),
+                    resets_at: Some(resets_at),
+                    blocking_active: used >= self.limit_secs,
+                }
+            }
+            None => YoutubeBudgetStatus {
+                used_secs: 0,
+                limit_secs: self.limit_secs,
+                window_secs: self.window_secs,
+                window_started_at: None,
+                resets_at: None,
+                blocking_active: false,
+            },
+        }
+    }
+}
+
+/// Snapshot of the unproductive YouTube watch-time budget returned over IPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YoutubeBudgetStatus {
+    #[serde(default)]
+    pub used_secs: u64,
+    #[serde(default = "default_yt_limit_secs")]
+    pub limit_secs: u64,
+    #[serde(default = "default_yt_window_secs")]
+    pub window_secs: u64,
+    #[serde(default)]
+    pub window_started_at: Option<u64>,
+    #[serde(default)]
+    pub resets_at: Option<u64>,
+    #[serde(default)]
+    pub blocking_active: bool,
+}
+
+impl Default for YoutubeBudgetStatus {
+    fn default() -> Self {
+        Self {
+            used_secs: 0,
+            limit_secs: DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS,
+            window_secs: DEFAULT_YT_BUDGET_WINDOW_SECS,
+            window_started_at: None,
+            resets_at: None,
+            blocking_active: false,
+        }
+    }
+}
+
+impl YoutubeBudgetStatus {
+    /// Returns `(used_secs, blocking_active, remaining_window_secs)` taking
+    /// `resets_at` expiration into account at `now`.
+    pub fn effective_at(&self, now: u64) -> (u64, bool, Option<u64>) {
+        if let Some(resets_at) = self.resets_at {
+            if now >= resets_at {
+                return (0, false, None);
+            }
+            let remaining = resets_at.saturating_sub(now);
+            let used = self.used_secs.min(self.limit_secs);
+            (used, self.blocking_active || used >= self.limit_secs, Some(remaining))
+        } else {
+            let used = self.used_secs.min(self.limit_secs);
+            (used, self.blocking_active || used >= self.limit_secs, None)
+        }
+    }
+
+    pub fn is_blocking_at(&self, now: u64) -> bool {
+        self.effective_at(now).1
+    }
+
+    /// Formats seconds as `MMm SSs` (e.g., `12m 05s` or `40m 00s`).
+    pub fn format_duration_mm_ss(secs: u64) -> String {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins:02}m {rem:02}s")
+    }
+
+    /// Formats seconds as `Xh Ym` (or `Ym` when under 1 hour).
+    pub fn format_duration_hh_mm(secs: u64) -> String {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if hours > 0 {
+            format!("{hours}h {mins:02}m")
+        } else {
+            let secs_rem = secs % 60;
+            if mins > 0 {
+                format!("{mins}m {secs_rem:02}s")
+            } else {
+                format!("{secs_rem}s")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_video_ids() {
+        assert!(is_valid_youtube_video_id("dQw4w9WgXcQ"));
+        assert!(is_valid_youtube_video_id("aircAruvnKk"));
+        assert!(is_valid_youtube_video_id("a_b-C012345"));
+        assert!(!is_valid_youtube_video_id("short"));
+        assert!(!is_valid_youtube_video_id("way_too_long_id"));
+        assert!(!is_valid_youtube_video_id("bad!char123"));
+    }
+
+    #[test]
+    fn extracts_ids_from_supported_youtube_urls() {
+        let id = Some("dQw4w9WgXcQ".to_string());
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("youtube.com/watch?v=dQw4w9WgXcQ&t=42s"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ#t=10"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share"),
+            id
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
+            id
+        );
+        assert_eq!(extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc"), id);
+        assert_eq!(extract_youtube_video_id("youtu.be/dQw4w9WgXcQ"), id);
+    }
+
+    #[test]
+    fn rejects_non_video_and_non_youtube_urls() {
+        assert_eq!(extract_youtube_video_id("https://www.youtube.com/"), None);
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/results?search_query=rust"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/feed/subscriptions"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/@3blue1brown"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/playlist?list=PLZHQObOWTQDNU6R1_67000Dx_ZCJB-3pi"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://example.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://notyoutube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=tooshort"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_video_id("ftp://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(extract_youtube_video_id("just some words"), None);
+    }
+
+    #[test]
+    fn parse_video_id_or_url_accepts_both() {
+        assert_eq!(
+            parse_youtube_video_id_or_url("dQw4w9WgXcQ").unwrap(),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            parse_youtube_video_id_or_url("https://youtu.be/aircAruvnKk").unwrap(),
+            "aircAruvnKk"
+        );
+        assert!(parse_youtube_video_id_or_url("https://www.youtube.com/").is_err());
+    }
+
+    #[test]
+    fn prob_percent_converts_basis_points() {
+        let rec = YoutubeEvalRecord {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            block: true,
+            reason: "model_decision".to_string(),
+            final_prob_bps: Some(7435),
+            title: None,
+            channel_name: None,
+            channel_id: None,
+            cached: false,
+            error_code: None,
+            error_message: None,
+            evaluated_at: 1,
+        };
+        assert_eq!(rec.prob_percent(), Some(74.35));
+    }
+
+    #[test]
+    fn youtube_watch_budget_accumulates_caps_and_resets() {
+        let mut b = YoutubeWatchBudget::default();
+        assert_eq!(b.limit_secs, 2400);
+        assert_eq!(b.window_secs, 21_600);
+
+        let t0 = 1_000_000;
+        let s0 = b.status_at(t0);
+        assert_eq!(s0.used_secs, 0);
+        assert!(!s0.blocking_active);
+        assert_eq!(s0.resets_at, None);
+
+        // Zero delta does not start a window
+        assert!(!b.record_watch_secs(0, t0));
+        assert_eq!(b.window_started_at, None);
+
+        // Single call clamped to MAX_WATCH_DELTA_SECS_PER_CALL (60s)
+        assert!(b.record_watch_secs(999, t0));
+        assert_eq!(b.used_secs, 60);
+        assert_eq!(b.window_started_at, Some(t0));
+
+        // Backwards clock jump does not reset window
+        assert!(!b.refresh_window(t0 - 500));
+        assert_eq!(b.used_secs, 60);
+
+        // Accumulate to threshold (40 min = 2400s) and verify cap
+        for i in 1..=45 {
+            b.record_watch_secs(60, t0 + i * 60);
+        }
+        let s_hit = b.status_at(t0 + 2700);
+        assert_eq!(s_hit.used_secs, 2400);
+        assert!(s_hit.blocking_active);
+        assert_eq!(s_hit.resets_at, Some(t0 + 21_600));
+        assert!(s_hit.is_blocking_at(t0 + 21_599));
+        assert!(!s_hit.is_blocking_at(t0 + 21_600));
+
+        // Just before 6h: still blocked
+        assert!(!b.refresh_window(t0 + 21_599));
+        assert!(b.status_at(t0 + 21_599).blocking_active);
+
+        // At 6h: resets to 0
+        assert!(b.refresh_window(t0 + 21_600));
+        let s_reset = b.status_at(t0 + 21_600);
+        assert_eq!(s_reset.used_secs, 0);
+        assert!(!s_reset.blocking_active);
+        assert_eq!(s_reset.window_started_at, None);
+    }
+
+    #[test]
+    fn youtube_budget_duration_formatting() {
+        assert_eq!(YoutubeBudgetStatus::format_duration_mm_ss(0), "00m 00s");
+        assert_eq!(YoutubeBudgetStatus::format_duration_mm_ss(725), "12m 05s");
+        assert_eq!(YoutubeBudgetStatus::format_duration_mm_ss(2400), "40m 00s");
+        assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(21_600), "6h 00m");
+        assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(3720), "1h 02m");
+        assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(125), "2m 05s");
+        assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(42), "42s");
+    }
+}

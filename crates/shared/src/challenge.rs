@@ -23,6 +23,7 @@ pub enum ChallengeActionKind {
     Pause,
     Uninstall,
     QuitTray,
+    DisableYoutubeGuard,
 }
 
 /// Privileged action that requires passing a `Challenge` first.
@@ -35,6 +36,7 @@ pub enum ProtectedAction {
     Pause { minutes: u32 },
     Uninstall,
     QuitTray,
+    DisableYoutubeGuard,
 }
 
 impl ProtectedAction {
@@ -46,6 +48,7 @@ impl ProtectedAction {
             ProtectedAction::Pause { .. } => ChallengeActionKind::Pause,
             ProtectedAction::Uninstall => ChallengeActionKind::Uninstall,
             ProtectedAction::QuitTray => ChallengeActionKind::QuitTray,
+            ProtectedAction::DisableYoutubeGuard => ChallengeActionKind::DisableYoutubeGuard,
         }
     }
 
@@ -59,6 +62,7 @@ impl ProtectedAction {
             ProtectedAction::Pause { minutes } => format!("pause protection for {minutes} minute(s)"),
             ProtectedAction::Uninstall => "authorize uninstall".to_string(),
             ProtectedAction::QuitTray => "quit the tray browser watcher".to_string(),
+            ProtectedAction::DisableYoutubeGuard => "disable YouTube AI Guard".to_string(),
         }
     }
 }
@@ -445,6 +449,7 @@ mod tests {
         assert!(!bank.matching(ChallengeActionKind::RemoveUrlPath).is_empty());
         assert!(!bank.matching(ChallengeActionKind::QuitTray).is_empty());
         assert!(!bank.matching(ChallengeActionKind::Uninstall).is_empty());
+        assert!(!bank.matching(ChallengeActionKind::DisableYoutubeGuard).is_empty());
     }
 
     #[test]

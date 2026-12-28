@@ -4,6 +4,8 @@ mod hosts_manager;
 mod process_enforcer;
 mod steam_cef;
 mod steam_watcher;
+mod youtube_fetch;
+mod youtube_guard;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -21,6 +23,7 @@ use steam_cef::{
     detect_steam_install_dir, ensure_cef_debug_file, CefFileState, SteamCefWatcher,
     DEFAULT_STEAM_CEF_PORT,
 };
+use youtube_guard::{YoutubeGuardEngine, YoutubeGuardSnapshot};
 use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
 use shared::domain::normalize_domain;
 use shared::hmac_util::{generate_nonce_hex, load_or_create_key, SignedEnvelope};
@@ -34,6 +37,7 @@ use shared::pipe::{run_pipe_server, wake_pipe_server};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use shared::url_path::normalize_url_path;
+use shared::youtube::{YoutubeBudgetStatus, YoutubeWatchBudget};
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
 
 const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
@@ -114,6 +118,9 @@ struct ServiceConfig {
     no_steam_cef: bool,
     steam_cef_port: u16,
     steam_dir: Option<PathBuf>,
+    catguard_bundle: Option<PathBuf>,
+    onnxruntime_dll: Option<PathBuf>,
+    no_youtube_guard: bool,
 }
 
 fn parse_args() -> Result<ServiceConfig, String> {
@@ -136,6 +143,9 @@ fn parse_args() -> Result<ServiceConfig, String> {
     let mut no_steam_cef = false;
     let mut steam_cef_port = DEFAULT_STEAM_CEF_PORT;
     let mut steam_dir: Option<PathBuf> = None;
+    let mut catguard_bundle: Option<PathBuf> = None;
+    let mut onnxruntime_dll: Option<PathBuf> = None;
+    let mut no_youtube_guard = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -240,6 +250,19 @@ fn parse_args() -> Result<ServiceConfig, String> {
                     .ok_or_else(|| "--steam-dir requires a directory path".to_string())?;
                 steam_dir = Some(PathBuf::from(val));
             }
+            "--catguard-bundle" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--catguard-bundle requires a directory path".to_string())?;
+                catguard_bundle = Some(PathBuf::from(val));
+            }
+            "--onnxruntime-dll" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--onnxruntime-dll requires a file path".to_string())?;
+                onnxruntime_dll = Some(PathBuf::from(val));
+            }
+            "--no-youtube-guard" => no_youtube_guard = true,
             "--test-block-process" => {
                 let val = args
                     .next()
@@ -291,6 +314,9 @@ fn parse_args() -> Result<ServiceConfig, String> {
         no_steam_cef,
         steam_cef_port,
         steam_dir,
+        catguard_bundle,
+        onnxruntime_dll,
+        no_youtube_guard,
     })
 }
 
@@ -317,6 +343,9 @@ fn print_usage() {
     println!("  --no-steam-cef              Disable Steam CEF DevTools watcher");
     println!("  --steam-cef-port <port>     Steam CEF loopback port (default: {DEFAULT_STEAM_CEF_PORT})");
     println!("  --steam-dir <path>          Override detected Steam install directory");
+    println!("  --catguard-bundle <path>    Override CatGuard AI bundle directory");
+    println!("  --onnxruntime-dll <path>    Override onnxruntime.dll path for CatGuard AI");
+    println!("  --no-youtube-guard          Disable CatGuard YouTube AI Guard initialization");
     println!("  --test-block-process <exe>  Console-only decoy executable name for safe termination testing");
 }
 
@@ -326,6 +355,7 @@ struct GuardState {
     key: [u8; 32],
     config: BlocklistConfig,
     config_hmac_valid: bool,
+    youtube_budget: YoutubeWatchBudget,
     challenges: ChallengeManager,
     tokens: TokenStore,
     hosts: HostsManager,
@@ -348,6 +378,17 @@ impl GuardState {
         let config_path = cfg.data_dir.join("blocklist.json");
         let backup_path = cfg.data_dir.join("blocklist.backup.json");
         let (config, config_hmac_valid) = load_config_with_backup(&config_path, &backup_path, &key)?;
+
+        let budget_path = cfg.data_dir.join("youtube_budget.json");
+        let budget_backup_path = cfg.data_dir.join("youtube_budget.backup.json");
+        let mut youtube_budget =
+            load_youtube_budget_with_backup(&budget_path, &budget_backup_path, &key)?;
+        youtube_budget.normalize_policy();
+        let now = unix_now_secs();
+        if youtube_budget.refresh_window(now) {
+            log_line("[youtube-budget] 6-hour watch window expired on startup; counter reset to 0s.");
+            let _ = save_youtube_budget_files(&budget_path, &budget_backup_path, &key, &youtube_budget);
+        }
 
         let hosts_backup_path = cfg.data_dir.join("hosts.backup.json");
         let hosts = if let Some(custom_path) = &cfg.hosts_file {
@@ -399,6 +440,7 @@ impl GuardState {
             key,
             config,
             config_hmac_valid,
+            youtube_budget,
             challenges: ChallengeManager::new(Box::new(JsonBankChallenge::embedded())),
             tokens: TokenStore::default(),
             hosts,
@@ -449,6 +491,24 @@ impl GuardState {
 
     fn config_backup_path(&self) -> PathBuf {
         self.data_dir.join("blocklist.backup.json")
+    }
+
+    fn youtube_budget_path(&self) -> PathBuf {
+        self.data_dir.join("youtube_budget.json")
+    }
+
+    fn youtube_budget_backup_path(&self) -> PathBuf {
+        self.data_dir.join("youtube_budget.backup.json")
+    }
+
+    fn save_youtube_budget(&mut self) -> io::Result<()> {
+        self.youtube_budget.updated_at = unix_now_secs();
+        save_youtube_budget_files(
+            &self.youtube_budget_path(),
+            &self.youtube_budget_backup_path(),
+            &self.key,
+            &self.youtube_budget,
+        )
     }
 
     fn stand_down_path(&self) -> PathBuf {
@@ -596,6 +656,13 @@ impl GuardState {
             }
         }
 
+        if self.youtube_budget.refresh_window(now) {
+            log_line("[youtube-budget] 6-hour watch window expired; counter reset to 0s.");
+            if let Err(e) = self.save_youtube_budget() {
+                log_error(&format!("[youtube-budget] Failed to persist window reset: {e}"));
+            }
+        }
+
         let paused = self.paused_until(now).is_some();
         self.sync_hosts(paused);
         self.sync_doh(paused);
@@ -674,7 +741,11 @@ impl GuardState {
         }
     }
 
-    fn handle_request(&mut self, env: RequestEnvelope) -> ResponseEnvelope {
+    fn handle_request(
+        &mut self,
+        env: RequestEnvelope,
+        youtube_snapshot: Option<&YoutubeGuardSnapshot>,
+    ) -> ResponseEnvelope {
         if env.version != IPC_PROTOCOL_VERSION {
             return ResponseEnvelope::new(Response::Error {
                 code: "version_mismatch".to_string(),
@@ -696,6 +767,17 @@ impl GuardState {
                 let steam_snap = self.steam.snapshot();
                 let cef_snap = self.steam_cef.snapshot();
                 let proc_snap = self.processes.snapshot();
+                let yt_fallback = YoutubeGuardSnapshot {
+                    enabled: self.config.youtube_guard_enabled,
+                    ready: false,
+                    status: "unavailable".to_string(),
+                    checked: 0,
+                    blocked: 0,
+                    allowed: 0,
+                    errors: 0,
+                    recent_evals: Vec::new(),
+                };
+                let yt = youtube_snapshot.unwrap_or(&yt_fallback);
 
                 Response::Status(ServiceStatus {
                     mode: mode.to_string(),
@@ -729,6 +811,15 @@ impl GuardState {
                     last_terminated_process: proc_snap.last_terminated,
                     last_integrity_check: self.last_integrity_check,
                     check_interval_secs: self.check_interval_secs,
+                    youtube_guard_enabled: yt.enabled,
+                    youtube_guard_ready: yt.ready,
+                    youtube_guard_status: yt.status.clone(),
+                    youtube_guard_checked: yt.checked,
+                    youtube_guard_blocked: yt.blocked,
+                    youtube_guard_allowed: yt.allowed,
+                    youtube_guard_errors: yt.errors,
+                    youtube_recent_evals: yt.recent_evals.clone(),
+                    youtube_budget: self.youtube_budget.status_at(now),
                 })
             }
             Request::AddDomain { domain } => match normalize_domain(&domain) {
@@ -972,6 +1063,7 @@ impl GuardState {
                     }
                     ProtectedAction::Uninstall => ProtectedAction::Uninstall,
                     ProtectedAction::QuitTray => ProtectedAction::QuitTray,
+                    ProtectedAction::DisableYoutubeGuard => ProtectedAction::DisableYoutubeGuard,
                 };
                 let prompt = self.challenges.issue(normalized_action);
                 Response::ChallengeIssued(prompt)
@@ -1104,6 +1196,84 @@ impl GuardState {
                     nonce: sd.nonce,
                 }
             }
+            Request::SetYoutubeGuardEnabled { enabled, token } => {
+                if !enabled {
+                    let Some(tok) = token else {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "unauthorized".to_string(),
+                            message: "disabling YouTube AI Guard requires a challenge unlock token"
+                                .to_string(),
+                        });
+                    };
+                    if let Err(msg) = self
+                        .tokens
+                        .consume(&tok, &ProtectedAction::DisableYoutubeGuard)
+                    {
+                        return ResponseEnvelope::new(Response::Error {
+                            code: "unauthorized".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+                self.config.youtube_guard_enabled = enabled;
+                if let Err(e) = self.save_config() {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "io_error".to_string(),
+                        message: format!("failed to persist config: {e}"),
+                    });
+                }
+                log_line(&format!(
+                    "[youtube-ai] YouTube AI Guard set to enabled={enabled}."
+                ));
+                Response::YoutubeGuardUpdated { enabled }
+            }
+            Request::RecordYoutubeWatchTime {
+                elapsed_secs,
+                video_id,
+            } => {
+                let now = unix_now_secs();
+                let paused = self.paused_until(now).is_some();
+                let reset = self.youtube_budget.refresh_window(now);
+                if reset {
+                    log_line("[youtube-budget] 6-hour watch window expired; counter reset to 0s.");
+                }
+                if paused || !self.config.youtube_guard_enabled {
+                    if reset {
+                        if let Err(e) = self.save_youtube_budget() {
+                            log_error(&format!(
+                                "[youtube-budget] Failed to persist window reset: {e}"
+                            ));
+                        }
+                    }
+                    return ResponseEnvelope::new(Response::YoutubeBudget(
+                        self.youtube_budget.status_at(now),
+                    ));
+                }
+
+                let was_blocking = self.youtube_budget.status_at(now).blocking_active;
+                let changed = self.youtube_budget.record_watch_secs(elapsed_secs, now) || reset;
+                let status = self.youtube_budget.status_at(now);
+                if !was_blocking && status.blocking_active {
+                    log_line(&format!(
+                        "[youtube-budget] Unproductive YouTube limit reached ({} / {}, video={video_id:?}); blocking active until unix {:?}.",
+                        YoutubeBudgetStatus::format_duration_mm_ss(status.used_secs),
+                        YoutubeBudgetStatus::format_duration_mm_ss(status.limit_secs),
+                        status.resets_at
+                    ));
+                }
+                if changed {
+                    if let Err(e) = self.save_youtube_budget() {
+                        log_error(&format!(
+                            "[youtube-budget] Failed to persist watch budget: {e}"
+                        ));
+                    }
+                }
+                Response::YoutubeBudget(status)
+            }
+            Request::EvaluateYoutubeVideo { .. } => Response::Error {
+                code: "internal_error".to_string(),
+                message: "EvaluateYoutubeVideo must be handled outside GuardState lock".to_string(),
+            },
         };
 
         ResponseEnvelope::new(response)
@@ -1174,6 +1344,91 @@ fn load_config_with_backup(
                 "[warning] Config HMAC verification failed ({msg}); starting with default config."
             ));
             Ok((BlocklistConfig::default(), false))
+        }
+    }
+}
+
+fn read_signed_youtube_budget(path: &Path, key: &[u8]) -> Result<YoutubeWatchBudget, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let env: SignedEnvelope =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid envelope JSON: {e}"))?;
+    env.open(key).map_err(|e| format!("HMAC failed: {e}"))
+}
+
+fn save_youtube_budget_files(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+    budget: &YoutubeWatchBudget,
+) -> io::Result<()> {
+    let envelope = SignedEnvelope::seal(key, budget)?;
+    let json = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes = json.as_bytes();
+    write_atomic(path, bytes)?;
+    write_atomic(backup_path, bytes)?;
+    Ok(())
+}
+
+enum BudgetCheck {
+    Valid(YoutubeWatchBudget),
+    RestoredFromBackup(YoutubeWatchBudget),
+    Invalid(String),
+}
+
+fn verify_or_restore_youtube_budget(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+) -> BudgetCheck {
+    match read_signed_youtube_budget(path, key) {
+        Ok(b) => BudgetCheck::Valid(b),
+        Err(primary_err) => match read_signed_youtube_budget(backup_path, key) {
+            Ok(backup_b) => {
+                if let Ok(backup_raw) = fs::read(backup_path) {
+                    let _ = write_atomic(path, &backup_raw);
+                }
+                BudgetCheck::RestoredFromBackup(backup_b)
+            }
+            Err(backup_err) => BudgetCheck::Invalid(format!(
+                "primary ({primary_err}); backup ({backup_err})"
+            )),
+        },
+    }
+}
+
+fn load_youtube_budget_with_backup(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+) -> io::Result<YoutubeWatchBudget> {
+    if !path.exists() && !backup_path.exists() {
+        let mut budget = YoutubeWatchBudget::default();
+        budget.updated_at = unix_now_secs();
+        save_youtube_budget_files(path, backup_path, key, &budget)?;
+        return Ok(budget);
+    }
+
+    match verify_or_restore_youtube_budget(path, backup_path, key) {
+        BudgetCheck::Valid(b) => {
+            if !backup_path.exists() {
+                if let Ok(raw) = fs::read(path) {
+                    let _ = write_atomic(backup_path, &raw);
+                }
+            }
+            Ok(b)
+        }
+        BudgetCheck::RestoredFromBackup(b) => {
+            log_line(
+                "[youtube-budget] Restored youtube_budget.json from HMAC-verified backup on startup.",
+            );
+            Ok(b)
+        }
+        BudgetCheck::Invalid(msg) => {
+            log_error(&format!(
+                "[youtube-budget] HMAC verification failed ({msg}); starting with fresh 0s budget."
+            ));
+            Ok(YoutubeWatchBudget::default())
         }
     }
 }
@@ -1262,6 +1517,13 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     }
 
     let state = Arc::new(Mutex::new(initial_state));
+    let youtube_engine = YoutubeGuardEngine::spawn_init(
+        !cfg.no_youtube_guard,
+        cfg.catguard_bundle.clone(),
+        cfg.onnxruntime_dll.clone(),
+        cfg.data_dir.clone(),
+        Arc::new(|msg| log_line(msg)),
+    );
     let bg_handle = spawn_background_loop(
         Arc::clone(&state),
         Duration::from_secs(cfg.check_interval_secs),
@@ -1270,9 +1532,64 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     );
 
     let pipe_state = Arc::clone(&state);
+    let pipe_yt = Arc::clone(&youtube_engine);
     let pipe_result = run_pipe_server(&cfg.pipe_name, &STOP_FLAG, move |req| {
+        if let Request::EvaluateYoutubeVideo { video_id } = &req.request {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            // Check pause/toggle briefly then RELEASE GuardState lock before network/ONNX inference.
+            let allowed_skip = match pipe_state.lock() {
+                Ok(guard) => {
+                    let paused = guard.paused_until(unix_now_secs()).is_some();
+                    if paused {
+                        Some("paused")
+                    } else if !guard.config.youtube_guard_enabled {
+                        Some("disabled")
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "internal_error".to_string(),
+                        message: "service state lock poisoned".to_string(),
+                    });
+                }
+            };
+            if let Some(reason) = allowed_skip {
+                return ResponseEnvelope::new(Response::YoutubeVerdict(
+                    shared::youtube::YoutubeEvalRecord {
+                        video_id: video_id.clone(),
+                        block: false,
+                        reason: reason.to_string(),
+                        final_prob_bps: None,
+                        title: None,
+                        channel_name: None,
+                        channel_id: None,
+                        cached: false,
+                        error_code: None,
+                        error_message: None,
+                        evaluated_at: unix_now_secs(),
+                    },
+                ));
+            }
+            let verdict = pipe_yt.evaluate(video_id);
+            return ResponseEnvelope::new(Response::YoutubeVerdict(verdict));
+        }
+
         match pipe_state.lock() {
-            Ok(mut guard) => guard.handle_request(req),
+            Ok(mut guard) => {
+                let yt_snap = matches!(req.request, Request::Status)
+                    .then(|| pipe_yt.snapshot(guard.config.youtube_guard_enabled));
+                guard.handle_request(req, yt_snap.as_ref())
+            }
             Err(_) => ResponseEnvelope::new(Response::Error {
                 code: "internal_error".to_string(),
                 message: "service state lock poisoned".to_string(),
@@ -1507,6 +1824,7 @@ mod tests {
             blocked_keywords: Vec::new(),
             blocked_processes: Vec::new(),
             blocked_url_paths: Vec::new(),
+            youtube_guard_enabled: true,
             paused_until: None,
             updated_at: 1234,
         };
@@ -1547,5 +1865,41 @@ mod tests {
             .any(|d| d.contains("steampowered")));
         let patched = shared::hosts::patch_hosts("127.0.0.1 localhost\r\n", &cfg.blocked_domains);
         assert!(!patched.contains("steampowered"));
+    }
+
+    #[test]
+    fn youtube_budget_persists_restores_tamper_and_resets() {
+        let nonce = generate_nonce_hex().unwrap();
+        let dir = std::env::temp_dir().join(format!("dg-budget-test-{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        let key = generate_key().unwrap();
+        let path = dir.join("youtube_budget.json");
+        let backup = dir.join("youtube_budget.backup.json");
+
+        let t0 = 2_000_000u64;
+        let mut budget = load_youtube_budget_with_backup(&path, &backup, &key).unwrap();
+        budget.normalize_policy();
+        assert_eq!(budget.used_secs, 0);
+
+        for i in 0..40 {
+            budget.record_watch_secs(60, t0 + i * 60);
+        }
+        assert!(budget.status_at(t0 + 2400).blocking_active);
+        save_youtube_budget_files(&path, &backup, &key, &budget).unwrap();
+
+        // Tamper primary file and ensure backup restores intact 2400s budget.
+        let orig = fs::read_to_string(&path).unwrap();
+        fs::write(&path, orig.replace("2400", "0")).unwrap();
+        let restored = load_youtube_budget_with_backup(&path, &backup, &key).unwrap();
+        assert_eq!(restored.used_secs, 2400);
+        assert!(restored.status_at(t0 + 2400).blocking_active);
+
+        // After 6 hours, window resets cleanly.
+        let mut after_6h = restored;
+        assert!(after_6h.refresh_window(t0 + 21_600));
+        assert_eq!(after_6h.used_secs, 0);
+        assert!(!after_6h.status_at(t0 + 21_600).blocking_active);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

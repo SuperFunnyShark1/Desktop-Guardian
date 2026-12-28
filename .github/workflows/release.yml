@@ -47,7 +47,11 @@ jobs:
 
           Copy-Item -Recurse -Force -LiteralPath "scripts" -Destination (Join-Path $stageDir "scripts")
           Copy-Item -Recurse -Force -LiteralPath "challenges" -Destination (Join-Path $stageDir "challenges")
+          Copy-Item -Force -LiteralPath "install.bat" -Destination (Join-Path $stageDir "install.bat")
           Copy-Item -Force -LiteralPath "README.md" -Destination (Join-Path $stageDir "README.md")
+          if (Test-Path -LiteralPath "catguard_pipeline/bundle") {
+            Copy-Item -Recurse -Force -LiteralPath "catguard_pipeline/bundle" -Destination (Join-Path $stageDir "catguard_bundle")
+          }
 
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
           $zipName = "desktop-guardian-$tag-x86_64-pc-windows-msvc.zip"
