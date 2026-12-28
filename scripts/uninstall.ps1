@@ -51,6 +51,9 @@ $StandDownPath = Join-Path $DataDir "stand-down.json"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
 $HostsPath = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
 $ClientExe = Join-Path $InstallDir "guard-client.exe"
+$ChallengesAudioDir = Join-Path $InstallDir "challenges\audio"
+$ChallengesSttDir = Join-Path $InstallDir "challenges\stt_models"
+$ChallengesArtworksDir = Join-Path $InstallDir "challenges\artworks"
 
 $BeginMarker = "# BEGIN DESKTOP-GUARDIAN MANAGED BLOCK"
 $EndMarker = "# END DESKTOP-GUARDIAN MANAGED BLOCK"
@@ -159,6 +162,9 @@ function Assert-Administrator {
 Write-Host "Desktop Guardian Uninstaller (Phase 9)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
 Write-Host "  Install dir:  `"$InstallDir`" (remove=$(-not $KeepInstallDir))"
+Write-Host "  Quote audio:  `"$ChallengesAudioDir`" (remove=$(Test-Path -LiteralPath $ChallengesAudioDir))"
+Write-Host "  Offline STT:  `"$ChallengesSttDir`" (remove=$(Test-Path -LiteralPath $ChallengesSttDir))"
+Write-Host "  Artworks:     `"$ChallengesArtworksDir`" (remove=$(Test-Path -LiteralPath $ChallengesArtworksDir))"
 Write-Host "  Data dir:     `"$DataDir`" (remove=$RemoveData)"
 Write-Host "  Hardened:     $IsHardened"
 Write-Host "  Hosts file:   `"$HostsPath`" (cleanup=$RemoveManagedHosts)"
@@ -287,6 +293,33 @@ Invoke-Step `
     }
 
 if (-not $KeepInstallDir) {
+    Invoke-Step `
+        -Description "Remove pre-rendered quote audio directory (if present)" `
+        -DisplayCommands @("If (Test-Path -LiteralPath `"$ChallengesAudioDir`") { Remove-Item -Recurse -Force -LiteralPath `"$ChallengesAudioDir`" }") `
+        -Action {
+            if (Test-Path -LiteralPath $ChallengesAudioDir) {
+                Remove-Item -Recurse -Force -LiteralPath $ChallengesAudioDir
+            }
+        }
+
+    Invoke-Step `
+        -Description "Remove offline STT models directory (if present)" `
+        -DisplayCommands @("If (Test-Path -LiteralPath `"$ChallengesSttDir`") { Remove-Item -Recurse -Force -LiteralPath `"$ChallengesSttDir`" }") `
+        -Action {
+            if (Test-Path -LiteralPath $ChallengesSttDir) {
+                Remove-Item -Recurse -Force -LiteralPath $ChallengesSttDir
+            }
+        }
+
+    Invoke-Step `
+        -Description "Remove inspirational artworks directory (if present)" `
+        -DisplayCommands @("If (Test-Path -LiteralPath `"$ChallengesArtworksDir`") { Remove-Item -Recurse -Force -LiteralPath `"$ChallengesArtworksDir`" }") `
+        -Action {
+            if (Test-Path -LiteralPath $ChallengesArtworksDir) {
+                Remove-Item -Recurse -Force -LiteralPath $ChallengesArtworksDir
+            }
+        }
+
     Invoke-Step `
         -Description "Remove install directory" `
         -DisplayCommands @("Remove-Item -Recurse -Force -LiteralPath `"$InstallDir`"") `

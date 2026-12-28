@@ -159,10 +159,41 @@ $DstTray = Join-Path $InstallDir "guard-tray.exe"
 $DstGui = Join-Path $InstallDir "guard-gui.exe"
 $DstBundleDir = Join-Path $InstallDir "catguard_bundle"
 $DstOnnxDll = Join-Path $InstallDir "onnxruntime.dll"
+$DstChallengesDir = Join-Path $InstallDir "challenges"
+$DstChallengesAudioDir = Join-Path $DstChallengesDir "audio"
+$DstChallengesSttDir = Join-Path $DstChallengesDir "stt_models"
+$DstChallengesArtworksDir = Join-Path $DstChallengesDir "artworks"
 $DstScriptsDir = Join-Path $InstallDir "scripts"
 $DstUninstall = Join-Path $DstScriptsDir "uninstall.ps1"
 $KeyPath = Join-Path $DataDir "guard.key"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
+
+# Resolve portable quote challenges directory (metadata + pre-rendered audio/)
+$ResolvedChallengesDir = ""
+foreach ($ccand in @((Join-Path $SourceDir "challenges"), (Join-Path $RepoRoot "challenges"))) {
+    if (-not [string]::IsNullOrWhiteSpace($ccand) -and (Test-Path -LiteralPath (Join-Path $ccand "challenges.json"))) {
+        $ResolvedChallengesDir = $ccand
+        break
+    }
+}
+$ResolvedChallengesAudioDir = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {
+    $audCand = Join-Path $ResolvedChallengesDir "audio"
+    if (Test-Path -LiteralPath $audCand) { $audCand } else { "" }
+} else {
+    ""
+}
+$ResolvedChallengesSttDir = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {
+    $sttCand = Join-Path $ResolvedChallengesDir "stt_models"
+    if (Test-Path -LiteralPath $sttCand) { $sttCand } else { "" }
+} else {
+    ""
+}
+$ResolvedChallengesArtworksDir = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {
+    $artCand = Join-Path $ResolvedChallengesDir "artworks"
+    if (Test-Path -LiteralPath $artCand) { $artCand } else { "" }
+} else {
+    ""
+}
 
 # Resolve CatGuard bundle directory
 $ResolvedBundleDir = ""
@@ -324,6 +355,24 @@ $YtDisplay = if ($DisableYoutubeGuard) {
     "ENABLED (WARNING: bundle.json not found; copy models into catguard_bundle)"
 }
 Write-Host "  YouTube AI:   $YtDisplay"
+$ChAudioDisplay = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesAudioDir)) {
+    "ENABLED (copying `"$ResolvedChallengesAudioDir`" -> `"$DstChallengesAudioDir`")"
+} else {
+    "NOT FOUND (visual-only fallback; run scripts\build_quote_audio.py)"
+}
+Write-Host "  Quote audio:  $ChAudioDisplay"
+$ChSttDisplay = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesSttDir)) {
+    "ENABLED (copying `"$ResolvedChallengesSttDir`" -> `"$DstChallengesSttDir`")"
+} else {
+    "NOT FOUND (mic skip fallback; run scripts\fetch_stt_models.py)"
+}
+Write-Host "  Offline STT:  $ChSttDisplay"
+$ChArtDisplay = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesArtworksDir)) {
+    "ENABLED (copying `"$ResolvedChallengesArtworksDir`" -> `"$DstChallengesArtworksDir`")"
+} else {
+    "NOT FOUND (no artworks; run scripts\fetch_artworks.py)"
+}
+Write-Host "  Artworks:     $ChArtDisplay"
 Write-Host "  Launch tray:  $LaunchTray"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
@@ -376,6 +425,43 @@ Invoke-Step `
             Copy-Item -Force -LiteralPath $SrcUninstall -Destination $DstUninstall
         }
     }
+
+if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {
+    Invoke-Step `
+        -Description "Copy portable challenges metadata (and pre-rendered audio\ / stt_models\ / artworks\ when present) to `"$DstChallengesDir`"" `
+        -DisplayCommands @(
+            "New-Item -ItemType Directory -Force -Path `"$DstChallengesDir`"",
+            "Copy-Item -Force `"$ResolvedChallengesDir\challenges.json`", `"quote_explanations.json`", `"audio_manifest.json`", `"stt_manifest.json`", `"artworks_manifest.json`", `"README.md`" -Destination `"$DstChallengesDir`"",
+            $(if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesAudioDir)) { "Copy-Item -Force `"$ResolvedChallengesAudioDir\*.ogg`" -Destination `"$DstChallengesAudioDir`"" } else { "# challenges\audio\ not present; skipping audio copy" }),
+            $(if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesSttDir)) { "Copy-Item -Recurse -Force `"$ResolvedChallengesSttDir\*`" -Destination `"$DstChallengesSttDir`"" } else { "# challenges\stt_models\ not present; skipping STT copy" }),
+            $(if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesArtworksDir)) { "Copy-Item -Force `"$ResolvedChallengesArtworksDir\*.webp`", `"*.png`" -Destination `"$DstChallengesArtworksDir`"" } else { "# challenges\artworks\ not present; skipping artwork copy" })
+        ) `
+        -Action {
+            New-Item -ItemType Directory -Force -Path $DstChallengesDir | Out-Null
+            foreach ($meta in @("challenges.json", "quote_explanations.json", "audio_manifest.json", "stt_manifest.json", "artworks_manifest.json", "README.md")) {
+                $srcMeta = Join-Path $ResolvedChallengesDir $meta
+                if (Test-Path -LiteralPath $srcMeta) {
+                    Copy-Item -Force -LiteralPath $srcMeta -Destination (Join-Path $DstChallengesDir $meta)
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesAudioDir)) {
+                New-Item -ItemType Directory -Force -Path $DstChallengesAudioDir | Out-Null
+                Get-ChildItem -LiteralPath $ResolvedChallengesAudioDir -File | Where-Object { $_.Extension -in ".ogg", ".opus" } | ForEach-Object {
+                    Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path $DstChallengesAudioDir $_.Name)
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesSttDir)) {
+                New-Item -ItemType Directory -Force -Path $DstChallengesSttDir | Out-Null
+                Copy-Item -Recurse -Force -Path (Join-Path $ResolvedChallengesSttDir "*") -Destination $DstChallengesSttDir
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesArtworksDir)) {
+                New-Item -ItemType Directory -Force -Path $DstChallengesArtworksDir | Out-Null
+                Get-ChildItem -LiteralPath $ResolvedChallengesArtworksDir -File | Where-Object { $_.Extension -in ".webp", ".png" } | ForEach-Object {
+                    Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path $DstChallengesArtworksDir $_.Name)
+                }
+            }
+        }
+}
 
 if (-not $DisableYoutubeGuard) {
     if (-not [string]::IsNullOrWhiteSpace($ResolvedBundleDir)) {

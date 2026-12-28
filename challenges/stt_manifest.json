@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "sherpa_onnx_crate_version": "2.0.4",
+  "release_repo": "k2-fsa/sherpa-onnx",
+  "release_tag": "asr-models",
+  "models": {
+    "moonshine_v2_en": {
+      "model_id": "sherpa-onnx-moonshine-base-en-quantized-2026-02-27",
+      "upstream_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2",
+      "license": "MIT",
+      "subdir": "moonshine-v2-en",
+      "encoder": "moonshine-v2-en/encoder_model.ort",
+      "merged_decoder": "moonshine-v2-en/decoder_model_merged.ort",
+      "tokens": "moonshine-v2-en/tokens.txt",
+      "notes": "k2-fsa/sherpa-onnx packages the larger English Moonshine v2 quantized model under base-en-quantized-2026-02-27."
+    },
+    "silero_vad_v5": {
+      "model_id": "silero_vad_v5",
+      "upstream_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx",
+      "license": "MIT",
+      "file": "silero_vad_v5.onnx",
+      "sample_rate_hz": 16000,
+      "window_samples": 512,
+      "window_ms": 32
+    }
+  },
+  "total_bytes": 143627011,
+  "files": [
+    {
+      "component": "moonshine_v2_en",
+      "path": "moonshine-v2-en/encoder_model.ort",
+      "bytes": 31326816,
+      "sha256": "7c66495948d0d08ec1af454cd4b5514862ae6511e94712a60e6d83eaec8dc8cf"
+    },
+    {
+      "component": "moonshine_v2_en",
+      "path": "moonshine-v2-en/decoder_model_merged.ort",
+      "bytes": 109424400,
+      "sha256": "d9d7b333af34bc552580576ddcf248a1c6c839e0d3b43b09afb9376ed009899d"
+    },
+    {
+      "component": "moonshine_v2_en",
+      "path": "moonshine-v2-en/tokens.txt",
+      "bytes": 549350,
+      "sha256": "2870d843e14c1e187bf1913a521562a63b53933814bd7f2145120468f494a049"
+    },
+    {
+      "component": "moonshine_v2_en",
+      "path": "moonshine-v2-en/LICENSE",
+      "bytes": 13344,
+      "sha256": "6148d7574a6554b7379b633cfd4c4fe5840c3f548d13bc83e00b52dc6fa00abd"
+    },
+    {
+      "component": "silero_vad_v5",
+      "path": "silero_vad_v5.onnx",
+      "bytes": 2313101,
+      "sha256": "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"
+    }
+  ]
+}

@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "format": "webp",
+  "artworks": [
+    {
+      "id": "wanderer_sea_of_fog",
+      "title": "Wanderer above the Sea of Fog",
+      "artist": "Caspar David Friedrich",
+      "year": "1818",
+      "significance": "Standing above the mist reminds us to face uncertainty with quiet resolve and a wider perspective.",
+      "categories": [
+        "stoic",
+        "western_classic",
+        "dostoevsky",
+        "bible"
+      ],
+      "file": "artworks/wanderer_sea_of_fog.webp",
+      "sha256": "a3c232540f57f24df7482e216770bbc292c5b335f3cca2dd92b0ab861780ca43",
+      "bytes": 153004,
+      "width": 960,
+      "height": 1229,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3ACaspar_David_Friedrich_-_Wanderer_above_the_sea_of_fog.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "return_of_the_prodigal_son",
+      "title": "The Return of the Prodigal Son",
+      "artist": "Rembrandt van Rijn",
+      "year": "c. 1669",
+      "significance": "An enduring image of mercy and redemption: no matter how far we wander, a way back remains open.",
+      "categories": [
+        "bible",
+        "dostoevsky",
+        "western_classic"
+      ],
+      "file": "artworks/return_of_the_prodigal_son.webp",
+      "sha256": "807b37c4f36645a755f66b1d3cd5488358ef72dbc3479b2f5c96ef7b7cd5c892",
+      "bytes": 146056,
+      "width": 960,
+      "height": 1253,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3ARembrandt_Harmensz_van_Rijn_-_Return_of_the_Prodigal_Son_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "storm_sea_of_galilee",
+      "title": "The Storm on the Sea of Galilee",
+      "artist": "Rembrandt van Rijn",
+      "year": "1633",
+      "significance": "Even when the storm threatens to overwhelm the vessel, steadfast faith holds firm against the waves.",
+      "categories": [
+        "bible",
+        "stoic"
+      ],
+      "file": "artworks/storm_sea_of_galilee.webp",
+      "sha256": "280e21090bcd263ea7790f427fe4ef7e8e926957fa5d0d16e6071788e86dc890",
+      "bytes": 120052,
+      "width": 960,
+      "height": 1193,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3ARembrandt_Christ_in_the_Storm_on_the_Lake_of_Galilee.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "the_ninth_wave",
+      "title": "The Ninth Wave",
+      "artist": "Ivan Aivazovsky",
+      "year": "1850",
+      "significance": "Warm dawn light breaking through towering waves captures the will to survive and keep holding on.",
+      "categories": [
+        "stoic",
+        "dostoevsky",
+        "western_classic",
+        "bible"
+      ],
+      "file": "artworks/the_ninth_wave.webp",
+      "sha256": "86a48a149b0a47d44d36231e166a5ffaef9c8593d5f0b3b213b4211781853ae8",
+      "bytes": 42034,
+      "width": 960,
+      "height": 645,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3AHovhannes_Aivazovsky_-_The_Ninth_Wave_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "starry_night",
+      "title": "The Starry Night",
+      "artist": "Vincent van Gogh",
+      "year": "1889",
+      "significance": "Painted from a quiet window during hardship, it transforms a dark night into radiant wonder and hope.",
+      "categories": [
+        "western_classic",
+        "dostoevsky",
+        "bible"
+      ],
+      "file": "artworks/starry_night.webp",
+      "sha256": "e2f314ccfa79b45e36a5632120b3222e679645ea29c993525e85b8002912c042",
+      "bytes": 271314,
+      "width": 960,
+      "height": 761,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3AVan_Gogh_-_Starry_Night_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "almond_blossoms",
+      "title": "Almond Blossoms",
+      "artist": "Vincent van Gogh",
+      "year": "1890",
+      "significance": "Fresh blossoms against a clear sky symbolize renewal, new beginnings, and quiet awakening.",
+      "categories": [
+        "bible",
+        "western_classic"
+      ],
+      "file": "artworks/almond_blossoms.webp",
+      "sha256": "23a1f0f1fca050e6b177b8a4b77446c216e716bd1e83cf4b3737ebc8e5309ac8",
+      "bytes": 183148,
+      "width": 960,
+      "height": 758,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3AVincent_van_Gogh_-_Almond_blossom_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "great_wave_kanagawa",
+      "title": "The Great Wave off Kanagawa",
+      "artist": "Katsushika Hokusai",
+      "year": "c. 1831",
+      "significance": "Against immense force, both the small boats and the distant peak teach humility, balance, and endurance.",
+      "categories": [
+        "stoic",
+        "western_classic"
+      ],
+      "file": "artworks/great_wave_kanagawa.webp",
+      "sha256": "eb955f905327f496a70b32156ba7d5217c58a3f08f15e1032acee9086032d7d9",
+      "bytes": 193420,
+      "width": 960,
+      "height": 645,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3ATsunami_by_hokusai_19th_century.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "voyage_of_life_manhood",
+      "title": "The Voyage of Life: Manhood",
+      "artist": "Thomas Cole",
+      "year": "1842",
+      "significance": "Navigating rough rapids while a guardian watches from afar illustrates perseverance through life's trials.",
+      "categories": [
+        "bible",
+        "western_classic",
+        "dostoevsky"
+      ],
+      "file": "artworks/voyage_of_life_manhood.webp",
+      "sha256": "c18deeee4cfe0da00902189fdf8311ea22d42d4fa23ace73df7fc30b85793a99",
+      "bytes": 73868,
+      "width": 960,
+      "height": 632,
+      "source_url": "https://commons.wikimedia.org/wiki/File%3AThomas_Cole_-_The_Voyage_of_Life_Manhood%2C_1842_%28National_Gallery_of_Art%29.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "the_sower",
+      "title": "The Sower",
+      "artist": "Jean-Francois Millet",
+      "year": "1850",
+      "significance": "Every faithful act of discipline plants a seed whose harvest comes through patient, daily perseverance.",
+      "categories": [
+        "bible",
+        "western_classic",
+        "stoic"
+      ],
+      "file": "artworks/the_sower.webp",
+      "sha256": "3512e3bd3226c21e4c8a128e3da98544d655e32be5aa5db4fc87735c2ac41a80",
+      "bytes": 228406,
+      "width": 960,
+      "height": 1182,
+      "source_url": "https://commons.wikimedia.org/wiki/File:Jean-Fran%C3%A7ois_Millet_-_The_Sower_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "monk_by_the_sea",
+      "title": "Monk by the Sea",
+      "artist": "Caspar David Friedrich",
+      "year": "1808-1810",
+      "significance": "A lone figure before sky and ocean invites stillness, humility, and reflection on what endures.",
+      "categories": [
+        "stoic",
+        "dostoevsky",
+        "bible"
+      ],
+      "file": "artworks/monk_by_the_sea.webp",
+      "sha256": "087d3b7135f7785e6ac1deaa58ffe75ce5e7fc1d0d6b3d452d7ae0860b232525",
+      "bytes": 73964,
+      "width": 960,
+      "height": 611,
+      "source_url": "https://commons.wikimedia.org/wiki/File:Caspar_David_Friedrich_-_Der_M%C3%B6nch_am_Meer_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "sierra_nevada",
+      "title": "Among the Sierra Nevada, California",
+      "artist": "Albert Bierstadt",
+      "year": "1868",
+      "significance": "Light breaking across majestic peaks evokes clarity, awe, and the promise beyond hard climbs.",
+      "categories": [
+        "western_classic",
+        "stoic",
+        "bible"
+      ],
+      "file": "artworks/sierra_nevada.webp",
+      "sha256": "8d029140ba55573010f0934fa36bfab7fe23b2872ac511b86a8cc74285728afa",
+      "bytes": 80628,
+      "width": 960,
+      "height": 574,
+      "source_url": "https://commons.wikimedia.org/wiki/File:Albert_Bierstadt_-_Among_the_Sierra_Nevada,_California_-_Google_Art_Project.jpg",
+      "license": "Public Domain"
+    },
+    {
+      "id": "fighting_temeraire",
+      "title": "The Fighting Temeraire",
+      "artist": "J. M. W. Turner",
+      "year": "1839",
+      "significance": "A noble vessel gliding through golden dusk honors duty completed and courage carried to the end.",
+      "categories": [
+        "stoic",
+        "western_classic",
+        "dostoevsky"
+      ],
+      "file": "artworks/fighting_temeraire.webp",
+      "sha256": "c2117a6fe0ffc526b8712786808cf0e2ba2937df5467b38c476173e0226b961b",
+      "bytes": 64734,
+      "width": 960,
+      "height": 713,
+      "source_url": "https://commons.wikimedia.org/wiki/File:The_Fighting_Temeraire,_JMW_Turner,_National_Gallery.jpg",
+      "license": "Public Domain"
+    }
+  ]
+}

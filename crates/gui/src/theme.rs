@@ -1,4 +1,7 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, RichText, Stroke,
+    Vec2,
+};
 
 // Steam-inspired dark palette
 pub const BG_CHARCOAL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x21); // #171a21
@@ -9,10 +12,93 @@ pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff); // #1a9fff
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x66, 0xc0, 0xf4); // #66c0f4
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3); // #e6edf3
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8f, 0xa3, 0xb8); // #8fa3b8
+pub const QUOTE_IVORY: Color32 = Color32::from_rgb(0xf4, 0xec, 0xd8); // warm authoritative parchment ivory
 
 pub const STATUS_GREEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
 pub const STATUS_AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 pub const STATUS_RED: Color32 = Color32::from_rgb(0xf8, 0x51, 0x49);
+
+pub fn quote_serif_family() -> FontFamily {
+    FontFamily::Name("QuoteSerif".into())
+}
+
+pub fn quote_serif_bold_family() -> FontFamily {
+    FontFamily::Name("QuoteSerifBold".into())
+}
+
+pub fn quote_serif_italic_family() -> FontFamily {
+    FontFamily::Name("QuoteSerifItalic".into())
+}
+
+fn load_system_font(candidates: &[&str]) -> Option<Vec<u8>> {
+    let windir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+    for name in candidates {
+        let p = fonts_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&p) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Registers a serious, authoritative literary serif typeface (Georgia, falling
+/// back to Palatino Linotype, Cambria, or Times New Roman) for quote passages,
+/// attributions, and typing text boxes without bloating the binary or
+/// redistributing proprietary system fonts.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let default_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    let reg = load_system_font(&["georgia.ttf", "pala.ttf", "times.ttf", "cambria.ttc"]);
+    let bold = load_system_font(&["georgiab.ttf", "palab.ttf", "timesbd.ttf", "cambriab.ttf"]);
+    let italic = load_system_font(&["georgiai.ttf", "palai.ttf", "timesi.ttf", "cambriai.ttf"]);
+
+    let mut reg_stack = Vec::new();
+    if let Some(bytes) = reg {
+        fonts
+            .font_data
+            .insert("quote_serif_reg".to_owned(), FontData::from_owned(bytes).into());
+        reg_stack.push("quote_serif_reg".to_owned());
+    }
+    reg_stack.extend(default_prop.iter().cloned());
+    fonts.families.insert(quote_serif_family(), reg_stack.clone());
+
+    let mut bold_stack = Vec::new();
+    if let Some(bytes) = bold {
+        fonts
+            .font_data
+            .insert("quote_serif_bold".to_owned(), FontData::from_owned(bytes).into());
+        bold_stack.push("quote_serif_bold".to_owned());
+    } else if fonts.font_data.contains_key("quote_serif_reg") {
+        bold_stack.push("quote_serif_reg".to_owned());
+    }
+    bold_stack.extend(default_prop.iter().cloned());
+    fonts.families.insert(quote_serif_bold_family(), bold_stack);
+
+    let mut italic_stack = Vec::new();
+    if let Some(bytes) = italic {
+        fonts.font_data.insert(
+            "quote_serif_italic".to_owned(),
+            FontData::from_owned(bytes).into(),
+        );
+        italic_stack.push("quote_serif_italic".to_owned());
+    } else if fonts.font_data.contains_key("quote_serif_reg") {
+        italic_stack.push("quote_serif_reg".to_owned());
+    }
+    italic_stack.extend(default_prop);
+    fonts
+        .families
+        .insert(quote_serif_italic_family(), italic_stack);
+
+    ctx.set_fonts(fonts);
+}
 
 pub fn apply_steam_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
@@ -103,7 +189,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(12.0));
+            ui.add(egui::Label::new(RichText::new(text).color(color).size(12.0)).wrap());
         });
 }
 
@@ -135,18 +221,21 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 pub fn stat_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, value_color: Color32, subtitle: &str) {
     ui.allocate_ui_with_layout(
-        Vec2::new(width, 90.0),
+        Vec2::new(width, 98.0),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             card_frame().show(ui, |ui| {
-                ui.set_min_size(Vec2::new((width - 28.0).max(80.0), 62.0));
+                ui.set_min_size(Vec2::new((width - 28.0).max(80.0), 70.0));
                 ui.label(RichText::new(title).color(TEXT_MUTED).size(11.5));
                 ui.add_space(2.0);
-                ui.label(RichText::new(value).color(value_color).size(17.0).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(value).color(value_color).size(17.0).strong())
+                        .wrap(),
+                );
                 if !subtitle.is_empty() {
                     ui.add(
                         egui::Label::new(RichText::new(subtitle).color(TEXT_MUTED).size(11.0))
-                            .truncate(),
+                            .wrap(),
                     );
                 }
             });

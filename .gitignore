@@ -40,3 +40,14 @@ catguard_pipeline/bundle_backup_*/
 dist/
 *.log
 *.log.1
+
+# Pre-rendered quote audio packs, temporary source caches, and local Supertonic 3 model cache
+challenges/audio/*.ogg
+challenges/audio/*.opus
+challenges/audio/*.wav
+challenges/audio/samples/
+challenges/stt_models/
+challenges/artworks/*.webp
+challenges/artworks/*.png
+models/supertonic3/
+scripts/.cache/

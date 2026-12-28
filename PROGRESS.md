@@ -204,3 +204,79 @@
   - `catguard_pipeline` tests: **36 passed, 0 failed** (`4` cli, `13` parity, `14` rules/preprocess, `5` translation/lang).
   - Workspace tests (`cargo test --workspace --locked --offline`): **81 passed, 0 failed, 3 ignored** (`36` shared, `29` service + `2` ignored, `11` tray + `1` ignored, `3` gui, `2` watchdog).
   - Release build (`cargo build --release --locked --offline --workspace`): **0 warnings** (32.83 s).
+
+### Phase 13 — Pre-Rendered Quote Challenge System (Supertonic 3 "James", Schema v2, Serious Serif GUI)
+- **Curated public-domain quote bank (`scripts/build_quote_bank.py`, `challenges/challenges.json`)**
+  - Extracted **452 distinct verbatim quotes** (12–65 words, normalized ASCII, balanced 3-segment splits, SHA-256 verified verbatim against cached WEB Bible JSON & Project Gutenberg sources):
+    - `bible`: **193** (World English Bible — Proverbs, Psalms, Ecclesiastes, Isaiah, Job, Lamentations, Deuteronomy, Joshua, Micah, Matthew, Luke, John, Romans, 1–2 Corinthians, Galatians, Ephesians, Philippians, Colossians, 1 Thessalonians, 2 Timothy, Titus, Hebrews, James, 1 Peter, 1 John)
+    - `stoic`: **66** (Marcus Aurelius, *Meditations*, George Long, PG `#15877`, Books II–XII)
+    - `dostoevsky`: **65** (Constance Garnett — *Crime and Punishment*, *The Brothers Karamazov*, *Notes from Underground*, *The Idiot*, *Demons*, *White Nights*)
+    - `western_classic`: **128** (Epictetus *Enchiridion* Higginson & *Discourses* Long, Seneca *Minor Dialogues*, St. Augustine *Confessions*, Boethius, Pascal *Pensées*, Thomas à Kempis, Plato *Apology* & *Republic*, Aristotle *Nicomachean Ethics*, Emerson *Essays: First Series*)
+  - Length tiers: `104` short, `265` medium, `83` long. Passed `--validate`.
+- **Pre-rendered Supertonic 3 audio (`scripts/build_quote_audio.py`, `challenges/audio_manifest.json`)**
+  - Isolated venv `models/supertonic3/.venv` (`productivity_cat_guard` and `catguard_pipeline` untouched).
+  - Full-precision `supertone-oss-archive/supertonic-3` (pinned revision `aafc6e32416a594460b32413efc49d7fe4ce6d46`), voice `M2.json` (**James**), `lang="en"`, `speed=0.9`, native `44.1 kHz` mono, **BigScience OpenRAIL-M** license.
+  - A/B tested `total_step` `10`, `12`, `16` across 1 Bible, 1 Meditations, and 1 Dostoevsky clip (saved in `challenges/audio/samples/`); selected **`total_step=16`** (0 NaN, 0 clipping, peak `-0.6` to `-0.9 dBFS`, RMS `-17.2` to `-17.6 dBFS`).
+  - Codec: **Ogg Vorbis** (`libvorbis -q:a 5`, 44.1 kHz mono, zero resampling) for pure-Rust offline decoding via `rodio v0.23.0` + `symphonia v0.5.5` (no native `libopus`/`cmake` toolchain) and native Android playback.
+  - Rendered **452/452 clips** in `8m 31s` (`6` workers, `intra_op=2`): **`61.33 MB`**, **`91.2 min`**, `-16 LUFS` / `-1.0 dBFS` TP normalized. Passed `--verify`.
+- **Schema v2 & session engine (`crates/shared/src/quote_challenge.rs`, `ipc.rs`, `challenge.rs`)**
+  - Preserved all 7 `ChallengeActionKind` / `ProtectedAction` variants and backwards-compatible v1 unit tests (`challenge.rs` uses inline legacy fixture); `guard-service.exe` rejects legacy v1 single-step IPC requests (`legacy_challenge_disabled`).
+  - Bible-first session selection, distinct category rotation, HMAC-signed `quote_history.json` ring buffer (last `75` IDs), `pause` **4 → 5 short-quote bump** (`< 22` words or `< 100` total words), `uninstall` **7 distinct quotes**, `disable_youtube_guard` **2**, single-target removals & `quit_tray` **1**.
+  - Per-quote `ChallengeStep` flow: `ListenAudio` → `TypeSegment` (×3, tolerant whitespace/punctuation/case-insensitive matching + proportional edit distance `0/1/2` rejecting skipped words & gibberish) → server-enforced `5s` `Cooldown` → `SpeakQuote` (`SpeechVerifier` trait stub; skip adds `+1` distinct extra quote, default `once_per_session`) → optional disabled `ExternalProof` Wear OS smartwatch hook (`ExternalProofVerifier`, HMAC-SHA256 verified against challenge nonce).
+- **Service, streaming GUI, serious serif typography & CLI (`service`, `gui`, `client`, scripts, `.gitignore`)**
+  - `guard-service.exe` loads **zero** audio (JSON metadata + `audio_manifest.json` hashes only). Idle RAM (`--no-youtube-guard`): **1.84 MB Private** (`23.62 MB` WS).
+  - `guard-gui.exe` (`crates/gui/src/audio_player.rs`): on-demand single-clip Ogg Vorbis streaming + SHA-256 verification + async next-quote prefetch + Replay Audio + visual fallback on missing/corrupt/no-device + buffer cleanup on leave/close. Idle RAM: **72.64 MB WS** (`76.22 MB` Private).
+  - Loaded runtime Windows serif typeface (**Georgia**, fallback Palatino/Times/Cambria) into `QuoteSerif`/`QuoteSerifBold`/`QuoteSerifItalic` for quote passages, attributions, and challenge typing `TextEdit` boxes; enlarged window (`940×680`, min `780×540`), wrapped `CentralPanel` in a single `ScrollArea`, removed redundant nested `ScrollArea`s and `.truncate()` calls so **all text is fully visible**.
+  - Updated `guard-client.exe`, `scripts/install.ps1`, `scripts/uninstall.ps1` (PS 5.1 AST clean, `-DryRun` clean), `.gitignore`, and `challenges/README.md`.
+- **Verification**
+  - `cargo test --workspace --offline`: **105 passed, 0 failed, 4 ignored** (`49` shared, `34` service + `2` ignored, `14` tray + `2` ignored, `6` gui, `2` watchdog; 0 warnings after cleaning `q2_view` in `shared` tests).
+  - `cargo build --release --workspace --offline`: **0 warnings** (`guard-service.exe` 18.23 MB, `guard-gui.exe` 5.89 MB, `guard-tray.exe` 974.5 KB, `guard-client.exe` 681 KB, `guard-watchdog.exe` 254.5 KB).
+  - PowerShell AST (0 errors, 0 `&&`/`||`) and `-DryRun` checks passed on `install.ps1` and `uninstall.ps1`.
+
+### Phase 14 — Offline Microphone Quote Verification (Moonshine v2 + Silero VAD v5), Dev Skip Button & 5-Minute Tab Persistence
+- **STT Models & Isolation (`scripts/fetch_stt_models.py`, `challenges/stt_manifest.json`, `.gitignore`)**
+  - Downloaded & SHA-256 verified **136.97 MB** under gitignored `challenges/stt_models/`:
+    - **Moonshine v2 English** (quantized `.ort`, MIT, packaged upstream as `sherpa-onnx-moonshine-base-en-quantized-2026-02-27`): `encoder_model.ort` (29.88 MB), `decoder_model_merged.ort` (104.36 MB), `tokens.txt` (0.52 MB), `LICENSE`.
+    - **Silero VAD v5** (MIT): `silero_vad_v5.onnx` (2.21 MB, 16 kHz, 512-sample / 32 ms frames).
+  - Used official **`sherpa-onnx` v2.0.4** (default `static` link mode) in `crates/gui/Cargo.toml` ONLY behind `default = ["local-stt"]` — statically links ONNX Runtime inside `guard-gui.exe` with **zero DLLs** emitted or conflicting with `guard-service.exe`'s `onnxruntime.dll` v1.20.1 (untouched, 11.03 MB).
+- **Pure-Rust Verification, Dev Skip & 5-Min Timeout (`crates/shared/src/speech_verify.rs`, `quote_challenge.rs`, `ipc.rs`)**
+  - Platform-agnostic `verify_spoken_quote(...)` (ready for future Android `SpeechRecognizer.createOnDeviceSpeechRecognizer` on API 31+ with `vad_speech_ratio: None`): contraction/punctuation/hyphen/digit/archaic normalization, order-preserving LCS word alignment with length-scaled edit tolerance (`0 / 1 / 2`), empty/duration/VAD sanity guards, and per-word `WordDiff` (`Matched` / `Misheard` / `Missing`).
+  - Added configurable `speech` block to `challenges/challenges.json` (`0.82` threshold, `0.35` min duration ratio, `0.15` min VAD ratio, `60s` max record cap) and `audio_duration_ms` to `QuoteView`.
+  - Added temporary **`StepSubmission::DevSkipStep`** (gated by `ENABLE_DEV_SKIP = true`, `// TODO: remove before final release`) and **5-minute inactivity timeout** (`SESSION_INACTIVITY_TIMEOUT_SECS = 300`).
+- **Lazy GUI STT Worker, `SpeakQuote` UI & Tab Persistence (`crates/gui/src/stt_audio.rs`, `stt_worker.rs`, `main.rs`, scripts, docs)**
+  - `cpal` v0.18.2 WASAPI capture + unit-tested mono downmix & linear resampler (48 kHz / 44.1 kHz → 16 kHz `f32`).
+  - Lazy-loads Moonshine v2 + Silero VAD v5 off the UI thread ONLY on entering `SpeakQuote`, verifies SHA-256 against `stt_manifest.json`, stays warm across quotes, and unloads immediately on completion/cancel/5-min timeout/close.
+  - `SpeakQuote` UI: state pills, optional multi-mic picker, live RMS input level meter, elapsed timer, **anti-cheat Replay Audio disable while recording**, color-coded word-by-word failure highlighting, **Skip — No Microphone (+1 extra quote)** fallback, and `"Skip Step [DEV TEST]"` button.
+  - Tab switches keep active challenge progress alive for **5 minutes without progress** (only stopping active audio playback), with `"Active Challenge (M:SS)"` sidebar item and `"Resume Active Challenge"` button on `Pause`.
+  - Updated `scripts/install.ps1`, `scripts/uninstall.ps1` (PS 5.1 AST clean, `-DryRun` clean), and `challenges/README.md` (incl. Windows mic permission & Android `SpeechRecognizer` porting guide).
+- **Verification**
+  - `scripts/fetch_stt_models.py --verify`: **5/5 verified (136.97 MB)**.
+  - End-to-end STT smoke test (`cargo test -p gui --offline -- --ignored --nocapture`): **3/3 real James clips passed at `100.0%` match** (`659 ms` load, `bible-002`: `267 ms` / `RTF=0.025`, `stoic-006`: `274 ms` / `RTF=0.025`, `dostoevsky-002`: `454 ms` / `RTF=0.026`).
+  - `cargo test --workspace --offline`: **110 passed, 0 failed, 7 ignored** (`54` shared, `32` service + `4` ignored, `14` tray + `2` ignored, `8` gui + `1` ignored, `2` watchdog).
+  - `cargo build --release --workspace --offline`: succeeded (`guard-gui.exe` `24.97 MB`, `guard-service.exe` `18.27 MB`, `guard-tray.exe` `0.96 MB`, `guard-client.exe` `0.68 MB`, `guard-watchdog.exe` `0.25 MB`; no extra DLLs; only benign MSVC `LNK4098: LIBCMT` note from static `sherpa-onnx`).
+  - PowerShell AST (0 errors, 0 `&&`/`||`) and `-DryRun` checks passed on `install.ps1` and `uninstall.ps1`.
+
+
+### Phase 15 — Curated Inspirational/Redemption/Perseverance Bank, Zero Cooldown & Once-Per-Session Mic Skip
+- **Quote bank rebuilt (`scripts/build_quote_bank.py` → `challenges/challenges.json`, `398` distinct verbatim quotes):**
+  - Strictly curated around inspiration, redemption, forgiveness, renewal, courage, and perseverance / will to keep going (added James Allen *As a Man Thinketh* PG `#4507`, Emerson *Essays: Second Series* PG `#2945`, Samuel Smiles *Self-Help* PG `#935`; removed narrative-heavy Dostoevsky selections).
+  - Breakdown: `bible` **174** (WEB), `stoic` **66** (Marcus Aurelius `29`, Seneca `18`, Epictetus `19`), `dostoevsky` **23** (*Brothers Karamazov* `18`, *The Idiot* `3`, *Crime and Punishment* `2`), `western_classic` **135** (Augustine `16`, à Kempis `18`, Pascal `12`, Boethius `7`, Emerson `30`, James Allen `16`, Samuel Smiles `18`, Plato `10`, Aristotle `8`).
+  - Length tiers: `92` short, `222` medium, `84` long. Passed `--validate`.
+- **Zero wait & once-per-session mic skip (`crates/shared/src/quote_challenge.rs`, `crates/gui/src/main.rs`):**
+  - Eliminated the 5-second wait (`DEFAULT_SEGMENT_COOLDOWN_SECS = 0`, `segment_cooldown_seconds: 0` in `challenges.json`).
+  - Confirmed `mic_skip_extra_quote_mode: "once_per_session"` turns 5 quotes into **6 total** (never 10), clarified GUI button text after first skip, and added unit test `pause_five_quotes_mic_skip_adds_only_one_quote_making_six_total`.
+  - Fixed minor unused-assignment warning in the new test (`let completed_ids;`).
+- **Incremental audio rebuild & verification (`scripts/build_quote_audio.py`, `challenges/audio_manifest.json`):**
+  - Upgraded `--resume` to reuse existing verified clips by `(text_sha256, voice_style_id, speed, total_step, codec)` with temp staging on ID shifts and stale clip cleanup.
+  - **`398/398` Ogg Vorbis clips verified** (`160` reused, `238` newly rendered, `61` stale `.ogg` removed): **`55.06 MB`**, **`82.0 min`**, `total_step=16`, voice James (`M2.json`), `-16 LUFS` / `-1.0 dBFS` TP.
+- **Verification & docs (`challenges/README.md`, `PROGRESS.md`):**
+  - `cargo test --workspace --offline`: **111 passed, 0 failed, 7 ignored** (plus `55` shared tests re-verified cleanly with 0 warnings after cleanup).
+  - `cargo build --release --workspace --offline`: succeeded (`guard-gui.exe` and `guard-service.exe` cleanly built; only benign MSVC `LNK4098: LIBCMT` note from static `sherpa-onnx`).
+  - Remember to re-run `scripts\install.ps1` (Admin) to deploy the updated binaries and `challenges\audio\` pack.
+
+
+### Phase 16 — Per-Quote Explanations, Public-Domain Artworks & Lowered Accent Threshold
+- **Spoken match threshold lowered (`0.82` → `0.72`):** Updated `DEFAULT_SPEECH_MATCH_THRESHOLD` in `crates/shared/src/speech_verify.rs` and `policy.speech.speech_match_threshold` in `scripts/build_quote_bank.py` / `challenges/challenges.json` (plus unit test confirming a ~75% accented transcript passes).
+- **Per-quote explanations (`challenges/quote_explanations.json`, `398/398`):** Added tailored 1–2 sentence explanations for every quote without altering any `text` or `text_sha256` (all `398/398` pre-rendered audio clips remain untouched and verified). Exposed `explanation` on `QuoteEntry` and `QuoteView`, with a **Show Explanation ▾ / Hide Explanation ▴** toggle in `guard-gui.exe` across `ListenAudio`, `TypeSegment`, and `SpeakQuote`.
+- **Public-domain artwork gallery (`scripts/fetch_artworks.py`, `challenges/artworks_manifest.json`, `crates/gui/src/artwork_gallery.rs`):** Fetched and SHA-256 verified **12 iconic WebP masterpieces (`1.56 MB`)** including Caspar David Friedrich's *Wanderer above the Sea of Fog*. `guard-gui.exe` loads/decodes at most one painting at a time on demand (with SHA-256 verification and silent fallback) and drops it on quote/session exit; `guard-service.exe` remains completely free of `image` and artwork files.
+- **Install scripts & `.gitignore`:** Updated `scripts/install.ps1` / `scripts/uninstall.ps1` to copy/remove `artworks_manifest.json`, `quote_explanations.json`, and `challenges\artworks\`.

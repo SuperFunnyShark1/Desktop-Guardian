@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::challenge::{ChallengePrompt, ProtectedAction};
+use crate::quote_challenge::{ChallengeSessionView, StepSubmission};
 use crate::schema::unix_now_secs;
 use crate::steam_budget::SteamBudgetStatus;
 use crate::youtube::{YoutubeBudgetStatus, YoutubeEvalRecord};
@@ -41,7 +42,7 @@ impl ResponseEnvelope {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Status,
@@ -57,6 +58,13 @@ pub enum Request {
     VerifyChallenge {
         challenge_id: String,
         response: String,
+    },
+    StartChallengeSession {
+        action: ProtectedAction,
+    },
+    AdvanceChallengeStep {
+        session_id: String,
+        submission: StepSubmission,
     },
     RemoveDomain { domain: String, token: String },
     RemoveKeyword { keyword: String, token: String },
@@ -164,7 +172,7 @@ pub struct IssuedToken {
     pub expires_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
     Status(ServiceStatus),
@@ -197,6 +205,7 @@ pub enum Response {
         total_url_paths: usize,
     },
     ChallengeIssued(ChallengePrompt),
+    ChallengeSessionUpdate(ChallengeSessionView),
     TokenIssued(IssuedToken),
     DomainRemoved {
         domain: String,

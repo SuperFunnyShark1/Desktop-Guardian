@@ -26,7 +26,7 @@ use steam_cef::{
     DEFAULT_STEAM_CEF_PORT,
 };
 use youtube_guard::{YoutubeGuardEngine, YoutubeGuardSnapshot};
-use shared::challenge::{ChallengeManager, JsonBankChallenge, ProtectedAction};
+use shared::challenge::ProtectedAction;
 use shared::domain::normalize_domain;
 use shared::hmac_util::{generate_nonce_hex, load_or_create_key, SignedEnvelope};
 use shared::ipc::{
@@ -36,6 +36,9 @@ use shared::ipc::{
 use shared::keywords::normalize_keyword;
 use shared::list_import::{large_list_warning, DEFAULT_MAX_DOMAINS};
 use shared::pipe::{run_pipe_server, wake_pipe_server};
+use shared::quote_challenge::{
+    AdvanceOutcome, AudioManifest, QuoteChallengeManager, RecentQuoteHistory,
+};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use shared::steam_budget::SteamWatchBudget;
@@ -365,7 +368,7 @@ struct GuardState {
     last_steam_game_poll: Instant,
     last_steam_budget_save: Instant,
     enforce_steam_games: bool,
-    challenges: ChallengeManager,
+    quote_challenges: QuoteChallengeManager,
     tokens: TokenStore,
     hosts: HostsManager,
     doh: DohPolicyManager,
@@ -458,6 +461,16 @@ impl GuardState {
             }
         }
 
+        let history_path = cfg.data_dir.join("quote_history.json");
+        let quote_history = load_quote_history(&history_path, &key);
+        let audio_manifest = load_audio_manifest();
+        log_line(&format!(
+            "[challenge] Schema v2 multi-quote bank loaded ({} quotes, {} manifest clip hashes, {} recent history IDs, zero audio loaded in service).",
+            shared::quote_challenge::QuoteBank::embedded().quotes.len(),
+            audio_manifest.clips.len(),
+            quote_history.ids.len()
+        ));
+
         Ok(Self {
             is_service: cfg.service,
             data_dir: cfg.data_dir.clone(),
@@ -470,7 +483,7 @@ impl GuardState {
             last_steam_game_poll: Instant::now(),
             last_steam_budget_save: Instant::now(),
             enforce_steam_games: cfg.enforce,
-            challenges: ChallengeManager::new(Box::new(JsonBankChallenge::embedded())),
+            quote_challenges: QuoteChallengeManager::embedded(quote_history, audio_manifest),
             tokens: TokenStore::default(),
             hosts,
             doh,
@@ -565,6 +578,25 @@ impl GuardState {
 
     fn url_manifest_path(&self) -> PathBuf {
         self.data_dir.join("managed-url-policies.json")
+    }
+
+    fn quote_history_path(&self) -> PathBuf {
+        self.data_dir.join("quote_history.json")
+    }
+
+    fn save_quote_history(&self) {
+        let envelope = match SignedEnvelope::seal(&self.key, self.quote_challenges.history()) {
+            Ok(env) => env,
+            Err(e) => {
+                log_error(&format!("[challenge] Failed to seal quote history: {e}"));
+                return;
+            }
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&envelope) {
+            if let Err(e) = write_atomic(&self.quote_history_path(), json.as_bytes()) {
+                log_error(&format!("[challenge] Failed to write quote_history.json: {e}"));
+            }
+        }
     }
 
     fn save_config(&mut self) -> io::Result<()> {
@@ -1155,7 +1187,11 @@ impl GuardState {
                     total_url_paths: self.config.blocked_url_paths.len(),
                 }
             }
-            Request::RequestChallenge { action } => {
+            Request::RequestChallenge { .. } | Request::VerifyChallenge { .. } => Response::Error {
+                code: "legacy_challenge_disabled".to_string(),
+                message: "single-step v1 challenges are disabled; use StartChallengeSession / AdvanceChallengeStep".to_string(),
+            },
+            Request::StartChallengeSession { action } => {
                 let normalized_action = match action {
                     ProtectedAction::RemoveDomain { domain } => match normalize_domain(&domain) {
                         Ok(d) => ProtectedAction::RemoveDomain { domain: d },
@@ -1199,14 +1235,42 @@ impl GuardState {
                     ProtectedAction::QuitTray => ProtectedAction::QuitTray,
                     ProtectedAction::DisableYoutubeGuard => ProtectedAction::DisableYoutubeGuard,
                 };
-                let prompt = self.challenges.issue(normalized_action);
-                Response::ChallengeIssued(prompt)
+                match self.quote_challenges.start_session(normalized_action) {
+                    Ok(view) => {
+                        log_line(&format!(
+                            "[challenge] Started session {} ({} quotes, {} words, bumped={})",
+                            view.session_id,
+                            view.total_quotes,
+                            view.total_words,
+                            view.pause_bumped_to_five
+                        ));
+                        Response::ChallengeSessionUpdate(view)
+                    }
+                    Err(msg) => Response::Error {
+                        code: "challenge_error".to_string(),
+                        message: msg,
+                    },
+                }
             }
-            Request::VerifyChallenge {
-                challenge_id,
-                response,
-            } => match self.challenges.verify_and_consume(&challenge_id, &response) {
-                Ok(action) => {
+            Request::AdvanceChallengeStep {
+                session_id,
+                submission,
+            } => match self
+                .quote_challenges
+                .advance(&session_id, submission, &self.key)
+            {
+                Ok(AdvanceOutcome::InProgress(view)) => Response::ChallengeSessionUpdate(view),
+                Ok(AdvanceOutcome::Completed {
+                    action,
+                    completed_quote_ids,
+                }) => {
+                    self.save_quote_history();
+                    log_line(&format!(
+                        "[challenge] Session completed ({} quotes: {}); issuing token for {}",
+                        completed_quote_ids.len(),
+                        completed_quote_ids.join(", "),
+                        action.description()
+                    ));
                     let token = self.tokens.issue(action);
                     Response::TokenIssued(token)
                 }
@@ -1447,6 +1511,43 @@ enum ConfigCheck {
     Valid(BlocklistConfig),
     RestoredFromBackup(BlocklistConfig),
     Invalid(String),
+}
+
+fn load_quote_history(path: &Path, key: &[u8]) -> RecentQuoteHistory {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return RecentQuoteHistory::default();
+    };
+    let Ok(env) = serde_json::from_str::<SignedEnvelope>(&raw) else {
+        return RecentQuoteHistory::default();
+    };
+    env.open::<RecentQuoteHistory>(key).unwrap_or_default()
+}
+
+/// Reads lightweight SHA-256 manifest JSON only (never loads audio files in service).
+fn load_audio_manifest() -> AudioManifest {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("challenges").join("audio_manifest.json"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("challenges").join("audio_manifest.json"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("challenges").join("audio_manifest.json"));
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("challenges").join("audio_manifest.json"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(manifest) = AudioManifest::from_json(&raw) {
+                return manifest;
+            }
+        }
+    }
+    AudioManifest::default()
 }
 
 fn read_signed_config(path: &Path, key: &[u8]) -> Result<BlocklistConfig, String> {

@@ -9,9 +9,34 @@ pub const CHALLENGE_SCHEMA_VERSION: u32 = 1;
 pub const PLACEHOLDER_CHALLENGE_TEXT: &str =
     "I am choosing to pause my guard intentionally and will restore protection.";
 
-/// Portable challenge bank compiled directly into the binary so editing a loose
-/// JSON file on disk cannot weaken active challenges.
-pub const EMBEDDED_CHALLENGES_JSON: &str = include_str!("../../../challenges/challenges.json");
+/// Legacy v1 portable challenge bank JSON fixture kept for backwards-compatible
+/// v1 unit tests. Active Desktop Guardian challenges use schema v2 in
+/// `challenges/challenges.json` via `quote_challenge::QuoteBank::embedded()`.
+pub const EMBEDDED_CHALLENGES_JSON: &str = r#"{
+  "schema_version": 1,
+  "challenges": [
+    {
+      "id": "reflection-pause-default",
+      "title": "Legacy Reflection Challenge",
+      "category": "reflection",
+      "actions": ["pause", "remove_domain", "remove_keyword", "remove_url_path", "quit_tray", "disable_youtube_guard"],
+      "case_sensitive": true,
+      "normalize_whitespace": true,
+      "min_seconds": 0,
+      "text": "I am choosing to pause my guard intentionally and will restore protection."
+    },
+    {
+      "id": "reflection-uninstall-default",
+      "title": "Legacy Uninstall Challenge",
+      "category": "reflection",
+      "actions": ["uninstall"],
+      "case_sensitive": true,
+      "normalize_whitespace": true,
+      "min_seconds": 0,
+      "text": "I am choosing to uninstall my guard intentionally."
+    }
+  ]
+}"#;
 
 /// Action categories matching `challenges/challenges.json`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]

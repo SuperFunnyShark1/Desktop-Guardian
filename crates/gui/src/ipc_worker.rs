@@ -6,11 +6,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui;
-use shared::challenge::{ChallengePrompt, ProtectedAction};
+use shared::challenge::ProtectedAction;
 use shared::domain::{normalize_domain, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
+use shared::quote_challenge::{ChallengeSessionView, StepSubmission};
 use shared::url_path::STEAM_URL_PATH_PRESET;
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeEvalRecord};
 
@@ -67,9 +68,9 @@ pub enum WorkerCmd {
     RequestChallenge {
         action: ProtectedAction,
     },
-    VerifyAndExecute {
-        challenge_id: String,
-        response: String,
+    AdvanceStep {
+        session_id: String,
+        submission: StepSubmission,
         action: ProtectedAction,
     },
 }
@@ -104,12 +105,9 @@ pub enum WorkerEvent {
     YoutubeGuardToggled {
         enabled: bool,
     },
-    ChallengeReady(ChallengePrompt),
+    ChallengeSessionReady(ChallengeSessionView),
     ChallengeRequestErr(String),
-    ChallengeWait {
-        message: String,
-    },
-    ChallengeFailed {
+    ChallengeStepRejected {
         message: String,
     },
     ActionSucceeded {
@@ -594,8 +592,10 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
             ]
         }
         WorkerCmd::RequestChallenge { action } => {
-            match call_pipe(pipe, Request::RequestChallenge { action }) {
-                Ok(Response::ChallengeIssued(prompt)) => vec![WorkerEvent::ChallengeReady(prompt)],
+            match call_pipe(pipe, Request::StartChallengeSession { action }) {
+                Ok(Response::ChallengeSessionUpdate(view)) => {
+                    vec![WorkerEvent::ChallengeSessionReady(view)]
+                }
                 Ok(Response::Error { code, message }) => {
                     vec![WorkerEvent::ChallengeRequestErr(format!("[{code}] {message}"))]
                 }
@@ -605,35 +605,36 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                 Err((msg, _)) => vec![WorkerEvent::ChallengeRequestErr(msg)],
             }
         }
-        WorkerCmd::VerifyAndExecute {
-            challenge_id,
-            response,
+        WorkerCmd::AdvanceStep {
+            session_id,
+            submission,
             action,
         } => {
             let token = match call_pipe(
                 pipe,
-                Request::VerifyChallenge {
-                    challenge_id,
-                    response,
+                Request::AdvanceChallengeStep {
+                    session_id,
+                    submission,
                 },
             ) {
+                Ok(Response::ChallengeSessionUpdate(view)) => {
+                    return vec![WorkerEvent::ChallengeSessionReady(view)];
+                }
                 Ok(Response::TokenIssued(issued)) => issued.token,
-                Ok(Response::Error { code, message })
-                    if code == "challenge_failed" && message.starts_with("please wait ") =>
-                {
-                    return vec![WorkerEvent::ChallengeWait { message }];
+                Ok(Response::Error { code, message }) if code == "challenge_failed" => {
+                    return vec![WorkerEvent::ChallengeStepRejected { message }];
                 }
                 Ok(Response::Error { code, message }) => {
-                    return vec![WorkerEvent::ChallengeFailed {
+                    return vec![WorkerEvent::ChallengeStepRejected {
                         message: format!("[{code}] {message}"),
                     }];
                 }
                 Ok(other) => {
-                    return vec![WorkerEvent::ChallengeFailed {
+                    return vec![WorkerEvent::ChallengeStepRejected {
                         message: format!("Unexpected response: {other:?}"),
                     }];
                 }
-                Err((msg, _)) => return vec![WorkerEvent::ChallengeFailed { message: msg }],
+                Err((msg, _)) => return vec![WorkerEvent::ChallengeStepRejected { message: msg }],
             };
 
             let follow_req = match &action {

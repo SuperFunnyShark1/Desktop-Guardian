@@ -8,6 +8,7 @@ use shared::domain::{generate_tld_variants, preset_domains};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
+use shared::quote_challenge::{ChallengeStep, StepSubmission};
 use shared::schema::unix_now_secs;
 use shared::url_path::STEAM_URL_PATH_PRESET;
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeBudgetStatus};
@@ -226,48 +227,128 @@ fn call_pipe(pipe_name: &str, request: Request) -> Result<Response, String> {
 }
 
 fn obtain_unlock_token(pipe_name: &str, action: ProtectedAction) -> Result<String, String> {
-    let prompt = match call_pipe(pipe_name, Request::RequestChallenge { action })? {
-        Response::ChallengeIssued(p) => p,
+    let mut session = match call_pipe(pipe_name, Request::StartChallengeSession { action })? {
+        Response::ChallengeSessionUpdate(view) => view,
         Response::Error { code, message } => return Err(format!("[{code}] {message}")),
         other => return Err(format!("unexpected response: {other:?}")),
     };
 
-    if !prompt.title.is_empty() {
-        println!("=== {} ===", prompt.title);
+    println!("=== Desktop Guardian Quote Challenge ===");
+    println!(
+        "Action: {} ({} quote(s), {} total words)",
+        session.action.description(),
+        session.total_quotes,
+        session.total_words
+    );
+    if let Some(notice) = &session.notice {
+        println!("Note: {notice}");
     }
-    println!("{}", prompt.prompt);
-    if prompt.min_seconds > 0 {
-        println!("(Minimum reflection timer: {} second(s))", prompt.min_seconds);
-    }
-    print!("Response: ");
-    io::stdout().flush().map_err(|e| e.to_string())?;
-
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read challenge response: {e}"))?;
 
     loop {
-        match call_pipe(
-            pipe_name,
-            Request::VerifyChallenge {
-                challenge_id: prompt.challenge_id.clone(),
-                response: line.clone(),
-            },
-        )? {
-            Response::TokenIssued(issued) => return Ok(issued.token),
-            Response::Error { code, message }
-                if code == "challenge_failed" && message.starts_with("please wait ") =>
-            {
-                println!("{message}");
-                print!("Press Enter when ready to retry: ");
+        let q = &session.current_quote;
+        let submission = match &session.current_step {
+            ChallengeStep::ListenAudio { .. } => {
+                println!(
+                    "\n--- Quote {}/{} [{}] ({}w, {:?}) ---",
+                    session.current_quote_index + 1,
+                    session.total_quotes,
+                    q.category.display_name(),
+                    q.word_count,
+                    q.length_tier
+                );
+                println!("{} - {} ({} | {})", q.author, q.work, q.reference, q.translation);
+                println!("Passage: \"{}\"", q.text);
+                println!("Audio clip: challenges/{}", q.audio_file);
+                print!("Press Enter after reading/listening to begin typing (3 segments): ");
                 io::stdout().flush().map_err(|e| e.to_string())?;
                 let mut _dummy = String::new();
                 io::stdin()
                     .lock()
                     .read_line(&mut _dummy)
-                    .map_err(|e| format!("failed to wait for retry: {e}"))?;
+                    .map_err(|e| format!("failed to read input: {e}"))?;
+                StepSubmission::AudioListened
+            }
+            ChallengeStep::TypeSegment {
+                segment_index,
+                total_segments,
+                expected_text,
+                ..
+            } => {
+                println!(
+                    "\n[Quote {}/{} | Segment {}/{}] Type carefully (no copy/paste):",
+                    session.current_quote_index + 1,
+                    session.total_quotes,
+                    segment_index + 1,
+                    total_segments
+                );
+                println!("> {expected_text}");
+                print!("Type: ");
+                io::stdout().flush().map_err(|e| e.to_string())?;
+                let mut line = String::new();
+                io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| format!("failed to read input: {e}"))?;
+                StepSubmission::SegmentTyped { text: line }
+            }
+            ChallengeStep::Cooldown { seconds } => {
+                println!("\nWaiting {seconds}s confirmation pause before continuing...");
+                for rem in (1..=*seconds).rev() {
+                    print!("\r  {rem}s remaining... ");
+                    io::stdout().flush().map_err(|e| e.to_string())?;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                println!("\r  Ready.              ");
+                StepSubmission::CooldownComplete
+            }
+            ChallengeStep::SpeakQuote { skippable, .. } => {
+                println!(
+                    "\n[Quote {}/{} | Speak Step] Read aloud:",
+                    session.current_quote_index + 1,
+                    session.total_quotes
+                );
+                println!("> \"{}\"", q.text);
+                println!("(Use guard-gui.exe for offline microphone verification with Moonshine v2 + Silero VAD.)");
+                if *skippable {
+                    println!("Press Enter to skip microphone step (adds +1 extra quote per session policy).");
+                    let mut _dummy = String::new();
+                    io::stdin()
+                        .lock()
+                        .read_line(&mut _dummy)
+                        .map_err(|e| format!("failed to read input: {e}"))?;
+                    StepSubmission::SkipMicrophone
+                } else {
+                    return Err("microphone verification required but STT backend unavailable".to_string());
+                }
+            }
+            ChallengeStep::ExternalProof {
+                provider,
+                requirement,
+                challenge_nonce,
+                ..
+            } => {
+                return Err(format!(
+                    "external smartwatch proof required ({provider:?} / {requirement:?}, nonce={challenge_nonce})"
+                ));
+            }
+        };
+
+        match call_pipe(
+            pipe_name,
+            Request::AdvanceChallengeStep {
+                session_id: session.session_id.clone(),
+                submission,
+            },
+        )? {
+            Response::ChallengeSessionUpdate(next) => {
+                if let Some(notice) = &next.notice {
+                    println!("Note: {notice}");
+                }
+                session = next;
+            }
+            Response::TokenIssued(issued) => return Ok(issued.token),
+            Response::Error { code, message } if code == "challenge_failed" => {
+                println!("Try again: {message}");
             }
             Response::Error { code, message } => return Err(format!("[{code}] {message}")),
             other => return Err(format!("unexpected response: {other:?}")),
