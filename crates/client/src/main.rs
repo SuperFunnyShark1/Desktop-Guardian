@@ -33,6 +33,8 @@ enum Command {
     UrlBlockRemove(String),
     UrlBlockPreset(String),
     YoutubeCheck(String),
+    YoutubeOverride(String),
+    SteamOverride,
     YoutubeGuardSet(bool),
     Pause(u32),
     UninstallToken,
@@ -158,6 +160,13 @@ fn parse_args() -> Result<(String, Command), String> {
             }
             Command::YoutubeCheck(positional[1].clone())
         }
+        "youtube-override" => {
+            if positional.len() != 2 {
+                return Err("usage: guard-client youtube-override <url-or-video-id>".to_string());
+            }
+            Command::YoutubeOverride(positional[1].clone())
+        }
+        "steam-override" => Command::SteamOverride,
         "youtube-guard" => {
             if positional.len() != 2 {
                 return Err("usage: guard-client youtube-guard <enable|disable>".to_string());
@@ -201,6 +210,8 @@ fn print_usage() {
     println!("  guard-client [--pipe <name>] url-block remove <host/path>");
     println!("  guard-client [--pipe <name>] url-block preset steam");
     println!("  guard-client [--pipe <name>] youtube-check <url-or-video-id>");
+    println!("  guard-client [--pipe <name>] youtube-override <url-or-video-id>");
+    println!("  guard-client [--pipe <name>] steam-override");
     println!("  guard-client [--pipe <name>] youtube-guard <enable|disable>");
     println!("  guard-client [--pipe <name>] pause <minutes>");
     println!("  guard-client [--pipe <name>] uninstall-token");
@@ -352,6 +363,33 @@ fn main() {
                         "YouTube Watch:     {} / {} (blocking_active={blocking}, {reset_info})",
                         YoutubeBudgetStatus::format_duration_mm_ss(used),
                         YoutubeBudgetStatus::format_duration_mm_ss(st.youtube_budget.limit_secs)
+                    );
+                    if let Some(ov_id) = &st.youtube_budget.override_video_id {
+                        if st
+                            .youtube_budget
+                            .is_video_overridden_at(ov_id, unix_now_secs())
+                        {
+                            println!("YouTube Override:  active for '{ov_id}'");
+                        }
+                    }
+                    let (s_used, s_blocking, s_rem) =
+                        st.steam_budget.effective_at(unix_now_secs());
+                    let s_reset = match s_rem {
+                        Some(r) => format!(
+                            "resets in {}",
+                            YoutubeBudgetStatus::format_duration_hh_mm(r)
+                        ),
+                        None => "idle, window=6h".to_string(),
+                    };
+                    let s_game = st
+                        .steam_budget
+                        .playing_game
+                        .as_deref()
+                        .unwrap_or("none");
+                    println!(
+                        "Steam Games:       {} / {} (playing={s_game}, blocking_active={s_blocking}, {s_reset})",
+                        YoutubeBudgetStatus::format_duration_mm_ss(s_used),
+                        YoutubeBudgetStatus::format_duration_mm_ss(st.steam_budget.limit_secs)
                     );
                 }
                 if !st.process_enforcer_status.is_empty() {
@@ -737,6 +775,31 @@ fn main() {
             ),
             Err(msg) => Ok(Err(msg)),
         },
+        Command::YoutubeOverride(raw) => match parse_youtube_video_id_or_url(&raw) {
+            Ok(video_id) => {
+                call_pipe(&pipe_name, Request::ActivateYoutubeOverride { video_id }).map(|resp| {
+                    match resp {
+                        Response::YoutubeOverrideActivated { message, .. } => {
+                            println!("{message}");
+                            Ok(())
+                        }
+                        Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                        other => Err(format!("unexpected response: {other:?}")),
+                    }
+                })
+            }
+            Err(msg) => Ok(Err(msg)),
+        },
+        Command::SteamOverride => {
+            call_pipe(&pipe_name, Request::ActivateSteamOverride).map(|resp| match resp {
+                Response::SteamOverrideActivated { message, .. } => {
+                    println!("{message}");
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
         Command::YoutubeGuardSet(enabled) => {
             let token_res = if enabled {
                 Ok(None)

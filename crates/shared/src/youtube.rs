@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub const YOUTUBE_VIDEO_ID_LEN: usize = 11;
 pub const DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS: u64 = 40 * 60; // 40 minutes
 pub const DEFAULT_YT_BUDGET_WINDOW_SECS: u64 = 6 * 60 * 60; // 6 hours
+pub const DEFAULT_YT_OVERRIDE_COOLDOWN_SECS: u64 = 4 * 24 * 60 * 60; // 4 days
 pub const YT_BUDGET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_WATCH_DELTA_SECS_PER_CALL: u64 = 60;
 
@@ -173,6 +174,12 @@ pub struct YoutubeWatchBudget {
     pub limit_secs: u64,
     #[serde(default = "default_yt_window_secs")]
     pub window_secs: u64,
+    /// Single video ID exempted for the remainder of the current 6-hour window.
+    #[serde(default)]
+    pub override_video_id: Option<String>,
+    /// UTC epoch when the YouTube 1-video override was last activated (4-day cooldown).
+    #[serde(default)]
+    pub last_override_at: Option<u64>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -197,6 +204,8 @@ impl Default for YoutubeWatchBudget {
             used_secs: 0,
             limit_secs: DEFAULT_YT_UNPRODUCTIVE_LIMIT_SECS,
             window_secs: DEFAULT_YT_BUDGET_WINDOW_SECS,
+            override_video_id: None,
+            last_override_at: None,
             updated_at: 0,
         }
     }
@@ -222,6 +231,7 @@ impl YoutubeWatchBudget {
         if now.saturating_sub(start) >= self.window_secs {
             self.window_started_at = None;
             self.used_secs = 0;
+            self.override_video_id = None;
             self.updated_at = now;
             true
         } else {
@@ -252,8 +262,49 @@ impl YoutubeWatchBudget {
         changed
     }
 
+    /// Grants a single-video override for `video_id` when the 40-minute limit is maxed out,
+    /// subject to a 4-day cooldown.
+    pub fn activate_override(
+        &mut self,
+        video_id: &str,
+        now: u64,
+    ) -> Result<YoutubeBudgetStatus, String> {
+        let vid = video_id.trim();
+        if !is_valid_youtube_video_id(vid) {
+            return Err(format!("'{vid}' is not a valid 11-character YouTube video ID"));
+        }
+        self.refresh_window(now);
+        let st = self.status_at(now);
+        if !st.blocking_active {
+            return Err(
+                "YouTube override can only be used once the 40-minute limit is reached."
+                    .to_string(),
+            );
+        }
+        if let Some(last) = self.last_override_at {
+            let elapsed = now.saturating_sub(last);
+            if elapsed < DEFAULT_YT_OVERRIDE_COOLDOWN_SECS {
+                let rem = DEFAULT_YT_OVERRIDE_COOLDOWN_SECS.saturating_sub(elapsed);
+                return Err(format!(
+                    "YouTube override is on cooldown ({} remaining).",
+                    YoutubeBudgetStatus::format_duration_days_hh_mm(rem)
+                ));
+            }
+        }
+        self.override_video_id = Some(vid.to_string());
+        self.last_override_at = Some(now);
+        self.updated_at = now;
+        Ok(self.status_at(now))
+    }
+
     /// Computes a read-only status snapshot evaluated at `now`.
     pub fn status_at(&self, now: u64) -> YoutubeBudgetStatus {
+        let override_available_at = self.last_override_at.and_then(|last| {
+            let avail = last.saturating_add(DEFAULT_YT_OVERRIDE_COOLDOWN_SECS);
+            (now < avail).then_some(avail)
+        });
+        let override_available = override_available_at.is_none();
+
         let active = match self.window_started_at {
             Some(start) if now.saturating_sub(start) < self.window_secs => Some(start),
             _ => None,
@@ -269,6 +320,9 @@ impl YoutubeWatchBudget {
                     window_started_at: Some(start),
                     resets_at: Some(resets_at),
                     blocking_active: used >= self.limit_secs,
+                    override_video_id: self.override_video_id.clone(),
+                    override_available_at,
+                    override_available,
                 }
             }
             None => YoutubeBudgetStatus {
@@ -278,6 +332,9 @@ impl YoutubeWatchBudget {
                 window_started_at: None,
                 resets_at: None,
                 blocking_active: false,
+                override_video_id: None,
+                override_available_at,
+                override_available,
             },
         }
     }
@@ -298,6 +355,16 @@ pub struct YoutubeBudgetStatus {
     pub resets_at: Option<u64>,
     #[serde(default)]
     pub blocking_active: bool,
+    #[serde(default)]
+    pub override_video_id: Option<String>,
+    #[serde(default)]
+    pub override_available_at: Option<u64>,
+    #[serde(default = "default_yt_true")]
+    pub override_available: bool,
+}
+
+fn default_yt_true() -> bool {
+    true
 }
 
 impl Default for YoutubeBudgetStatus {
@@ -309,6 +376,9 @@ impl Default for YoutubeBudgetStatus {
             window_started_at: None,
             resets_at: None,
             blocking_active: false,
+            override_video_id: None,
+            override_available_at: None,
+            override_available: true,
         }
     }
 }
@@ -332,6 +402,28 @@ impl YoutubeBudgetStatus {
 
     pub fn is_blocking_at(&self, now: u64) -> bool {
         self.effective_at(now).1
+    }
+
+    /// Returns `true` when `video_id` is currently exempted by the 1-video override.
+    pub fn is_video_overridden_at(&self, video_id: &str, now: u64) -> bool {
+        if let Some(resets_at) = self.resets_at {
+            if now >= resets_at {
+                return false;
+            }
+        }
+        self.override_video_id.as_deref() == Some(video_id)
+    }
+
+    /// Formats seconds as `Xd Yh Zm` (or delegates to `format_duration_hh_mm` under 1 day).
+    pub fn format_duration_days_hh_mm(secs: u64) -> String {
+        let days = secs / 86_400;
+        if days == 0 {
+            return Self::format_duration_hh_mm(secs);
+        }
+        let rem = secs % 86_400;
+        let hours = rem / 3600;
+        let mins = (rem % 3600) / 60;
+        format!("{days}d {hours:02}h {mins:02}m")
     }
 
     /// Formats seconds as `MMm SSs` (e.g., `12m 05s` or `40m 00s`).
@@ -533,5 +625,47 @@ mod tests {
         assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(3720), "1h 02m");
         assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(125), "2m 05s");
         assert_eq!(YoutubeBudgetStatus::format_duration_hh_mm(42), "42s");
+        assert_eq!(YoutubeBudgetStatus::format_duration_days_hh_mm(345_600), "4d 00h 00m");
+        assert_eq!(YoutubeBudgetStatus::format_duration_days_hh_mm(90_060), "1d 01h 01m");
+    }
+
+    #[test]
+    fn youtube_one_video_override_enforces_4_day_cooldown() {
+        let mut b = YoutubeWatchBudget::default();
+        let t0 = 1_000_000;
+        // Rejected when limit not maxed out
+        assert!(b.activate_override("dQw4w9WgXcQ", t0).is_err());
+
+        for i in 0..40 {
+            b.record_play_secs_helper_test(60, t0 + i * 60);
+        }
+        let now = t0 + 2400;
+        let st = b.activate_override("dQw4w9WgXcQ", now).unwrap();
+        assert!(st.blocking_active);
+        assert!(!st.override_available);
+        assert!(st.is_video_overridden_at("dQw4w9WgXcQ", now));
+        assert!(!st.is_video_overridden_at("aircAruvnKk", now));
+
+        // Second override immediately fails (4-day cooldown)
+        assert!(b.activate_override("aircAruvnKk", now + 60).is_err());
+
+        // 6h window reset clears exempted video while keeping 4-day cooldown
+        let after_6h = t0 + 21_600;
+        assert!(b.refresh_window(after_6h));
+        let st_6h = b.status_at(after_6h);
+        assert_eq!(st_6h.override_video_id, None);
+        assert!(!st_6h.override_available);
+        assert!(!st_6h.is_video_overridden_at("dQw4w9WgXcQ", after_6h));
+
+        // Available again after 4 days
+        let after_4d = now + DEFAULT_YT_OVERRIDE_COOLDOWN_SECS;
+        assert!(b.status_at(after_4d).override_available);
+    }
+}
+
+#[cfg(test)]
+impl YoutubeWatchBudget {
+    fn record_play_secs_helper_test(&mut self, delta: u64, now: u64) {
+        self.record_watch_secs(delta, now);
     }
 }

@@ -183,6 +183,22 @@
   - Switched unproductive watch-time tracking from foreground-only UIA polling to live **Windows SMTC** (`GlobalSystemMediaTransportControlsSessionManager`) playback status (`Playing` vs `Paused`) so paused videos never increment the counter, while actively playing unproductive videos keep counting even in fullscreen, PiP, or unfocused/background windows (and auto-pause via `TryPauseAsync` once the 40-minute limit hits).
   - Seeded `yt_cache` from `ServiceStatus.youtube_recent_evals`, extended `YT_VERDICT_TTL_SECS` to 1 h (refreshing while playing), and shortened `YT_WATCH_FLUSH_SECS` to 3 s.
   - Added silent 3 s auto-refresh on GUI `Overview` and `YouTube AI` pages so the watch timer updates live without clicking `Refresh`.
+
+### Phase 12 — Steam 40m/6h Gameplay Timer & YouTube/Steam Override Buttons
+- **Shared budget models & IPC (`crates/shared/src/steam_budget.rs`, `youtube.rs`, `ipc.rs`)**
+  - Added `SteamWatchBudget` & `SteamBudgetStatus` (40 min / 2400 s base limit, 6 h / 21,600 s rolling reset window, 7-day override cooldown) and `LocalClockInfo`.
+  - Extended `YoutubeWatchBudget` & `YoutubeBudgetStatus` with `override_video_id` (exempts 1 specific video for the rest of the current 6 h window) and `last_override_at` (4-day cooldown persisting across 6 h resets).
+  - Added `ActivateYoutubeOverride`, `ActivateSteamOverride`, `Response::YoutubeOverrideActivated`, `Response::SteamOverrideActivated`, and `ServiceStatus.steam_budget`.
+- **Internet-verified clock & Steam game detection (`crates/service/src/net_time.rs`, `steam_game_tracker.rs`, `main.rs`)**
+  - `net_time` fetches HTTPS `Date:` header via WinHTTP (`www.google.com` → `www.cloudflare.com`, 3 s timeout) and converts to Windows local timezone, falling back to `GetSystemTime` when offline.
+  - `steam_game_tracker` tracks **only** active games (`\steamapps\common\<GameFolder>\` excluding Steam client/helpers/crash handlers/`Steamworks Shared`/`wallpaper_engine`, plus `HKEY_USERS\<SID>\Software\Valve\Steam\RunningAppID`). Never counts idle Steam and never kills `steam.exe` / `steamwebhelper.exe`.
+  - Persisted `steam_budget.json` (+ `.backup.json`) with HMAC tamper recovery. Once limit is reached in `--enforce` mode, terminates active game PIDs; weekly override adds `+1 h` normally, or allows play until `11:00 PM` local on Friday/Saturday after `7:00 PM`.
+- **YouTube 1-video override in tray, GUI & CLI (`crates/tray`, `crates/gui`, `crates/client`)**
+  - `guard-tray` skips `TryPauseAsync()` and foreground Back/`Ctrl+W`/`WM_CLOSE` for the overridden video ID (re-checking service policy right before blocking so freshly clicked overrides apply instantly); other unproductive videos remain blocked.
+  - Added **Steam Games** sidebar page, Overview stat card, **1-Video Override** card on **YouTube AI**, **Weekly Steam Override** card on **Steam Games**, and CLI commands `youtube-override` / `steam-override` + `status` summary.
+- **YouTube HTTP 429 metadata fix (`crates/service/src/youtube_fetch.rs`)**
+  - Diagnosed `error_fail_safe_allow` `[1001]` caused by YouTube temporarily rate-limiting `/watch` HTML scraping with `HTTP 429`.
+  - Switched `fetch_video_metadata` to `POST /youtubei/v1/player?prettyPrint=false` (InnerTube JSON) primary, with `/watch` HTML and `/oembed` JSON fallbacks, and handled RSS `HTTP 429` / `oembed:` channels gracefully without aborting classification.
 - **Verification**
   - `catguard_cli check-bundle`: `"status": "ok"`, `"verify_checksums": true`, `decision_threshold: 0.60`.
   - `catguard_pipeline` tests: **36 passed, 0 failed** (`4` cli, `13` parity, `14` rules/preprocess, `5` translation/lang).

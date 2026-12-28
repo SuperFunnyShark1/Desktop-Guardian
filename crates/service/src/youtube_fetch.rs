@@ -51,10 +51,12 @@ mod win_http {
         }
     }
 
-    pub fn https_get(
+    pub fn https_request(
+        verb: &str,
         host: &str,
         path_and_query: &str,
         extra_headers: &str,
+        request_body: Option<&[u8]>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, ProviderError> {
         unsafe {
@@ -81,7 +83,7 @@ mod win_http {
             }
             let _connect_guard = HInternetGuard(connect);
 
-            let verb_w = to_wide_null("GET");
+            let verb_w = to_wide_null(verb);
             let path_w = to_wide_null(path_and_query);
             let request = WinHttpOpenRequest(
                 connect,
@@ -106,14 +108,18 @@ mod win_http {
                 Some(buf) => (buf.as_ptr(), (buf.len().saturating_sub(1)) as u32),
                 None => (ptr::null(), 0),
             };
+            let (body_ptr, body_len) = match request_body {
+                Some(b) => (b.as_ptr().cast(), b.len() as u32),
+                None => (ptr::null(), 0),
+            };
 
             let sent = WinHttpSendRequest(
                 request,
                 hdr_ptr,
                 hdr_len,
-                ptr::null(),
-                0,
-                0,
+                body_ptr,
+                body_len,
+                body_len,
                 0,
             );
             if sent == 0 {
@@ -186,6 +192,32 @@ mod win_http {
             Ok(body)
         }
     }
+
+    pub fn https_get(
+        host: &str,
+        path_and_query: &str,
+        extra_headers: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ProviderError> {
+        https_request("GET", host, path_and_query, extra_headers, None, max_bytes)
+    }
+
+    pub fn https_post_json(
+        host: &str,
+        path_and_query: &str,
+        extra_headers: &str,
+        json_body: &[u8],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ProviderError> {
+        https_request(
+            "POST",
+            host,
+            path_and_query,
+            extra_headers,
+            Some(json_body),
+            max_bytes,
+        )
+    }
 }
 
 #[cfg(not(windows))]
@@ -195,6 +227,18 @@ mod win_http {
         _host: &str,
         _path_and_query: &str,
         _extra_headers: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, ProviderError> {
+        Err(ProviderError::NetworkOrTransient(
+            "WinHTTP is only available on Windows".to_string(),
+        ))
+    }
+
+    pub fn https_post_json(
+        _host: &str,
+        _path_and_query: &str,
+        _extra_headers: &str,
+        _json_body: &[u8],
         _max_bytes: usize,
     ) -> Result<Vec<u8>, ProviderError> {
         Err(ProviderError::NetworkOrTransient(
@@ -308,6 +352,76 @@ fn video_metadata_from_details(video_id: &str, details: &Value, is_short_hint: b
         description,
         duration_sec,
         is_short: Some(is_short),
+    })
+}
+
+/// Parses YouTube InnerTube `/youtubei/v1/player` JSON into [`VideoMetadata`].
+pub fn parse_innertube_player_metadata(
+    video_id: &str,
+    json_str: &str,
+) -> Result<VideoMetadata, ProviderError> {
+    let root: Value = serde_json::from_str(json_str).map_err(|e| {
+        ProviderError::InvalidData(format!(
+            "invalid InnerTube JSON for '{video_id}': {e}"
+        ))
+    })?;
+    if let Some(details) = root.get("videoDetails") {
+        return video_metadata_from_details(video_id, details, false);
+    }
+    if let Some(status) = root
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(Value::as_str)
+    {
+        if status.eq_ignore_ascii_case("ERROR") {
+            return Err(ProviderError::NotFound(format!(
+                "YouTube video '{video_id}' is unavailable (status={status})"
+            )));
+        }
+    }
+    Err(ProviderError::InvalidData(format!(
+        "missing videoDetails in InnerTube response for '{video_id}'"
+    )))
+}
+
+/// Parses YouTube `/oembed` JSON into [`VideoMetadata`] as a rate-limit-resilient fallback.
+pub fn parse_oembed_metadata(
+    video_id: &str,
+    json_str: &str,
+) -> Result<VideoMetadata, ProviderError> {
+    let root: Value = serde_json::from_str(json_str).map_err(|e| {
+        ProviderError::InvalidData(format!("invalid oEmbed JSON for '{video_id}': {e}"))
+    })?;
+    let title = root
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let author = root
+        .get("author_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if title.is_empty() {
+        return Err(ProviderError::InvalidData(format!(
+            "missing title in oEmbed response for '{video_id}'"
+        )));
+    }
+    let channel_id = if author.is_empty() {
+        "oembed:unknown".to_string()
+    } else {
+        format!("oembed:{author}")
+    };
+    Ok(VideoMetadata {
+        video_id: video_id.to_string(),
+        channel_id,
+        channel_name: author,
+        title,
+        description: String::new(),
+        duration_sec: None,
+        is_short: Some(false),
     })
 }
 
@@ -478,13 +592,82 @@ impl YouTubeMetadataProvider {
 
 impl MetadataProvider for YouTubeMetadataProvider {
     fn fetch_video_metadata(&self, video_id: &str) -> Result<VideoMetadata, ProviderError> {
+        // 1. Primary: InnerTube player JSON (avoids HTML /watch HTTP 429 rate limits).
+        let payload = serde_json::json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "en"
+                }
+            }
+        });
+        let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let it_headers = "Content-Type: application/json\r\nAccept-Language: en-US,en;q=0.9\r\n";
+        let it_err = match win_http::https_post_json(
+            "www.youtube.com",
+            "/youtubei/v1/player?prettyPrint=false",
+            it_headers,
+            &payload_bytes,
+            2 * 1024 * 1024,
+        ) {
+            Ok(body) => {
+                let text = String::from_utf8_lossy(&body);
+                match parse_innertube_player_metadata(video_id, &text) {
+                    Ok(meta) => {
+                        self.remember(&meta);
+                        return Ok(meta);
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+
+        // 2. Fallback 1: /watch HTML scraping.
         let path = format!("/watch?v={video_id}&hl=en");
         let headers = "Accept-Language: en-US,en;q=0.9\r\nCookie: SOCS=CAI\r\n";
-        let body = win_http::https_get("www.youtube.com", &path, headers, 4 * 1024 * 1024)?;
-        let html = String::from_utf8_lossy(&body);
-        let meta = parse_watch_page_metadata(video_id, &html)?;
-        self.remember(&meta);
-        Ok(meta)
+        let watch_err = match win_http::https_get("www.youtube.com", &path, headers, 4 * 1024 * 1024)
+        {
+            Ok(body) => {
+                let html = String::from_utf8_lossy(&body);
+                match parse_watch_page_metadata(video_id, &html) {
+                    Ok(meta) => {
+                        self.remember(&meta);
+                        return Ok(meta);
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+
+        // 3. Fallback 2: lightweight /oembed JSON (keeps title/channel/thumbnail scoring working).
+        let oembed_path =
+            format!("/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json");
+        let oembed_err = match win_http::https_get(
+            "www.youtube.com",
+            &oembed_path,
+            "Accept-Language: en-US,en;q=0.9\r\n",
+            256 * 1024,
+        ) {
+            Ok(body) => {
+                let text = String::from_utf8_lossy(&body);
+                match parse_oembed_metadata(video_id, &text) {
+                    Ok(meta) => {
+                        self.remember(&meta);
+                        return Ok(meta);
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+
+        Err(ProviderError::NetworkOrTransient(format!(
+            "all metadata endpoints failed for '{video_id}' (innertube: {it_err}; watch: {watch_err}; oembed: {oembed_err})"
+        )))
     }
 
     fn fetch_channel_recent_videos(
@@ -492,6 +675,9 @@ impl MetadataProvider for YouTubeMetadataProvider {
         channel_id: &str,
         limit: usize,
     ) -> Result<Vec<VideoMetadata>, ProviderError> {
+        if channel_id.starts_with("oembed:") {
+            return Ok(Vec::new());
+        }
         let path = format!("/feeds/videos.xml?channel_id={channel_id}");
         let headers = "Accept-Language: en-US,en;q=0.9\r\n";
         match win_http::https_get("www.youtube.com", &path, headers, 1024 * 1024) {
@@ -499,8 +685,12 @@ impl MetadataProvider for YouTubeMetadataProvider {
                 let xml = String::from_utf8_lossy(&body);
                 Ok(parse_channel_rss_videos(channel_id, &xml, limit))
             }
-            // Some topic/system channels have no public RSS feed; continue with video-only scoring.
+            // Some topic/system channels have no public RSS feed, or RSS may temporarily return 429;
+            // continue with per-video title + thumbnail scoring instead of failing open.
             Err(ProviderError::NotFound(_)) => Ok(Vec::new()),
+            Err(ProviderError::NetworkOrTransient(msg)) if msg.contains("HTTP 429") => {
+                Ok(Vec::new())
+            }
             Err(err) => Err(err),
         }
     }
@@ -588,5 +778,50 @@ mod tests {
         assert_eq!(items[0].channel_name, "Rust Lab");
         assert_eq!(items[0].is_short, Some(false));
         assert_eq!(items[1].is_short, Some(true));
+    }
+
+    #[test]
+    fn parses_innertube_and_oembed_metadata() {
+        let it_json = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"2SalCpcfdJI","title":"Atrioc Reacts to Europe","lengthSeconds":"1234","channelId":"UCU04k19bgQ9uVDkLWog-B_w","shortDescription":"React stream","author":"Coffee Cow"}}"#;
+        let meta = parse_innertube_player_metadata("2SalCpcfdJI", it_json).unwrap();
+        assert_eq!(meta.title, "Atrioc Reacts to Europe");
+        assert_eq!(meta.channel_id, "UCU04k19bgQ9uVDkLWog-B_w");
+        assert_eq!(meta.channel_name, "Coffee Cow");
+        assert_eq!(meta.description, "React stream");
+        assert_eq!(meta.duration_sec, Some(1234));
+        assert_eq!(meta.is_short, Some(false));
+
+        let unavail = r#"{"playabilityStatus":{"status":"ERROR"}}"#;
+        assert!(matches!(
+            parse_innertube_player_metadata("bad00000000", unavail),
+            Err(ProviderError::NotFound(_))
+        ));
+
+        let oembed = r#"{"title":"Fallback Video Title","author_name":"Some Channel","author_url":"https://www.youtube.com/@SomeChannel"}"#;
+        let om = parse_oembed_metadata("2SalCpcfdJI", oembed).unwrap();
+        assert_eq!(om.title, "Fallback Video Title");
+        assert_eq!(om.channel_name, "Some Channel");
+        assert_eq!(om.channel_id, "oembed:Some Channel");
+        assert!(om.validate().is_ok());
+    }
+
+    #[test]
+    #[ignore = "live network check against YouTube InnerTube player endpoint"]
+    fn live_fetches_youtube_metadata_via_innertube() {
+        let lookup: MetaLookup = Arc::new(Mutex::new(HashMap::new()));
+        let prov = YouTubeMetadataProvider::new(lookup);
+        let meta = prov
+            .fetch_video_metadata("2SalCpcfdJI")
+            .expect("expected InnerTube/fallback metadata for 2SalCpcfdJI");
+        println!(
+            "Fetched: id={} ch={} ({}) title={:?} desc_len={}",
+            meta.video_id,
+            meta.channel_name,
+            meta.channel_id,
+            meta.title,
+            meta.description.len()
+        );
+        assert!(!meta.title.is_empty());
+        assert!(!meta.channel_id.is_empty());
     }
 }

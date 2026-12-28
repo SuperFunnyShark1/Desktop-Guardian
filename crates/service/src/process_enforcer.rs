@@ -394,7 +394,7 @@ pub fn enumerate_processes() -> io::Result<Vec<ProcessEntry>> {
 }
 
 #[cfg(windows)]
-fn query_process_image_path(pid: u32) -> Option<String> {
+pub(crate) fn query_process_image_path(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -417,12 +417,12 @@ fn query_process_image_path(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn query_process_image_path(_pid: u32) -> Option<String> {
+pub(crate) fn query_process_image_path(_pid: u32) -> Option<String> {
     None
 }
 
 #[cfg(windows)]
-fn terminate_process_pid(pid: u32) -> io::Result<()> {
+pub(crate) fn terminate_process_pid(pid: u32) -> io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
@@ -446,7 +446,7 @@ fn terminate_process_pid(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn terminate_process_pid(_pid: u32) -> io::Result<()> {
+pub(crate) fn terminate_process_pid(_pid: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "TerminateProcess is only supported on Windows",

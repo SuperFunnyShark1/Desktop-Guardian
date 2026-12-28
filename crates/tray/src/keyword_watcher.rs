@@ -14,7 +14,7 @@ use shared::schema::unix_now_secs;
 use shared::youtube::{extract_youtube_video_id, YoutubeBudgetStatus, YoutubeEvalRecord};
 
 pub const POLL_INTERVAL_MS: u64 = 500;
-pub const STATUS_REFRESH_SECS: u64 = 10;
+pub const STATUS_REFRESH_SECS: u64 = 5;
 pub const CLOSE_COOLDOWN_MS: u64 = 2_500;
 pub const YT_PENDING_TTL_SECS: u64 = 30;
 pub const YT_VERDICT_TTL_SECS: u64 = 60 * 60; // 1 hour; refreshed while actively playing
@@ -1197,6 +1197,7 @@ mod win_watcher {
             policy.recent_evals.len()
         ));
         let mut next_refresh = Instant::now() + Duration::from_secs(STATUS_REFRESH_SECS);
+        let mut last_policy_refresh = Instant::now();
         let mut last_closed: HashMap<isize, Instant> = HashMap::new();
         let mut cached_addr_bar: HashMap<isize, IUIAutomationElement> = HashMap::new();
         let mut last_seen_yt: HashMap<isize, (String, Option<String>, Instant)> = HashMap::new();
@@ -1223,6 +1224,7 @@ mod win_watcher {
                 if let Some(updated) = refresh_policy(pipe_name) {
                     seed_cache_from_recent(&yt_cache, &updated.recent_evals);
                     policy = updated;
+                    last_policy_refresh = now;
                 }
                 next_refresh = now + Duration::from_secs(STATUS_REFRESH_SECS);
             }
@@ -1495,8 +1497,26 @@ mod win_watcher {
                                     *decided_at = now;
                                 }
                             }
-                            if policy.youtube_budget.is_blocking_at(now_unix) {
-                                let _ = media_sessions[sess_idx].1.TryPauseAsync();
+                            if policy.youtube_budget.is_blocking_at(now_unix)
+                                && !policy
+                                    .youtube_budget
+                                    .is_video_overridden_at(&playing_vid, now_unix)
+                            {
+                                if now.duration_since(last_policy_refresh) >= Duration::from_secs(2)
+                                {
+                                    if let Some(updated) = refresh_policy(pipe_name) {
+                                        seed_cache_from_recent(&yt_cache, &updated.recent_evals);
+                                        policy = updated;
+                                        last_policy_refresh = now;
+                                    }
+                                }
+                                if policy.youtube_budget.is_blocking_at(now_unix)
+                                    && !policy
+                                        .youtube_budget
+                                        .is_video_overridden_at(&playing_vid, now_unix)
+                                {
+                                    let _ = media_sessions[sess_idx].1.TryPauseAsync();
+                                }
                             }
                             Some(playing_vid)
                         } else {
@@ -1546,49 +1566,72 @@ mod win_watcher {
                 if let Some((hwnd, hwnd_key, exe, video_id, reason, prob_bps, title)) =
                     foreground_unproductive
                 {
-                    if policy.youtube_budget.is_blocking_at(now_unix) {
+                    let is_overridden = policy
+                        .youtube_budget
+                        .is_video_overridden_at(&video_id, now_unix);
+                    if !is_overridden && policy.youtube_budget.is_blocking_at(now_unix) {
                         let key = (hwnd_key, video_id.clone());
                         let (attempts, elapsed) = match yt_block_state.get(&key) {
                             Some((a, ts)) => (*a, now.duration_since(*ts)),
                             None => (0, Duration::MAX),
                         };
-                        if let Some(action) = decide_youtube_block_action(attempts, elapsed) {
-                            let prob_str = prob_bps
-                                .map(|b| format!("{:.1}%", b as f32 / 100.0))
-                                .unwrap_or_else(|| "n/a".to_string());
-                            let title_str = title.as_deref().unwrap_or("<unknown>");
-                            match action {
-                                YoutubeBlockAction::NavigateBack => {
-                                    log_event(&format!(
-                                        "[youtube] Blocking '{video_id}' in {exe} (limit reached, p={prob_str}, reason={reason}, title=\"{title_str}\") -> Browser Back."
-                                    ));
-                                    send_browser_back(hwnd);
-                                    yt_block_state.insert(key, (1, now));
-                                }
-                                YoutubeBlockAction::CloseTab => {
-                                    if send_ctrl_w_if_safe(hwnd) {
+                        let mut allow_override_skip = false;
+                        if attempts == 0
+                            && now.duration_since(last_policy_refresh) >= Duration::from_secs(2)
+                        {
+                            if let Some(updated) = refresh_policy(pipe_name) {
+                                seed_cache_from_recent(&yt_cache, &updated.recent_evals);
+                                policy = updated;
+                                last_policy_refresh = now;
+                            }
+                            if policy
+                                .youtube_budget
+                                .is_video_overridden_at(&video_id, now_unix)
+                                || !policy.youtube_budget.is_blocking_at(now_unix)
+                            {
+                                yt_block_state.remove(&key);
+                                allow_override_skip = true;
+                            }
+                        }
+                        if !allow_override_skip {
+                            if let Some(action) = decide_youtube_block_action(attempts, elapsed) {
+                                let prob_str = prob_bps
+                                    .map(|b| format!("{:.1}%", b as f32 / 100.0))
+                                    .unwrap_or_else(|| "n/a".to_string());
+                                let title_str = title.as_deref().unwrap_or("<unknown>");
+                                match action {
+                                    YoutubeBlockAction::NavigateBack => {
                                         log_event(&format!(
-                                            "[youtube] Blocking '{video_id}' in {exe} (still open) -> Ctrl+W close tab."
+                                            "[youtube] Blocking '{video_id}' in {exe} (limit reached, p={prob_str}, reason={reason}, title=\"{title_str}\") -> Browser Back."
                                         ));
-                                        yt_block_state.insert(key, (2, now));
-                                    } else {
+                                        send_browser_back(hwnd);
                                         yt_block_state.insert(key, (1, now));
                                     }
-                                }
-                                YoutubeBlockAction::CloseWindow => {
-                                    if should_close_with_cooldown(
-                                        &mut last_closed,
-                                        hwnd_key,
-                                        now,
-                                        cooldown,
-                                    ) {
-                                        log_event(&format!(
-                                            "[youtube] Blocking '{video_id}' in {exe} (still open) -> WM_CLOSE fallback."
-                                        ));
-                                        unsafe {
-                                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                    YoutubeBlockAction::CloseTab => {
+                                        if send_ctrl_w_if_safe(hwnd) {
+                                            log_event(&format!(
+                                                "[youtube] Blocking '{video_id}' in {exe} (still open) -> Ctrl+W close tab."
+                                            ));
+                                            yt_block_state.insert(key, (2, now));
+                                        } else {
+                                            yt_block_state.insert(key, (1, now));
                                         }
-                                        yt_block_state.remove(&key);
+                                    }
+                                    YoutubeBlockAction::CloseWindow => {
+                                        if should_close_with_cooldown(
+                                            &mut last_closed,
+                                            hwnd_key,
+                                            now,
+                                            cooldown,
+                                        ) {
+                                            log_event(&format!(
+                                                "[youtube] Blocking '{video_id}' in {exe} (still open) -> WM_CLOSE fallback."
+                                            ));
+                                            unsafe {
+                                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                            }
+                                            yt_block_state.remove(&key);
+                                        }
                                     }
                                 }
                             }
@@ -2059,6 +2102,22 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn youtube_override_spares_only_target_video() {
+        let mut budget = YoutubeBudgetStatus::default();
+        let t0 = 50_000u64;
+        budget.used_secs = budget.limit_secs;
+        budget.blocking_active = true;
+        budget.resets_at = Some(t0 + 21_600);
+        budget.override_video_id = Some("UO4X2oKmi68".to_string());
+
+        assert!(budget.is_blocking_at(t0));
+        assert!(budget.is_video_overridden_at("UO4X2oKmi68", t0));
+        assert!(!budget.is_video_overridden_at("dQw4w9WgXcQ", t0));
+        // After 6h window expires, exemption clears too
+        assert!(!budget.is_video_overridden_at("UO4X2oKmi68", t0 + 21_600));
     }
 
     #[cfg(windows)]

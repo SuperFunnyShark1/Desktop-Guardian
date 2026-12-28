@@ -59,6 +59,10 @@ pub enum WorkerCmd {
     CheckYoutubeVideo {
         raw: String,
     },
+    ActivateYoutubeOverride {
+        raw: String,
+    },
+    ActivateSteamOverride,
     EnableYoutubeGuard,
     RequestChallenge {
         action: ProtectedAction,
@@ -93,6 +97,10 @@ pub enum WorkerEvent {
     UrlPathErr(String),
     YoutubeCheckDone(YoutubeEvalRecord),
     YoutubeCheckErr(String),
+    YoutubeOverrideDone(String),
+    YoutubeOverrideErr(String),
+    SteamOverrideDone(String),
+    SteamOverrideErr(String),
     YoutubeGuardToggled {
         enabled: bool,
     },
@@ -460,6 +468,40 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     "Unexpected response: {other:?}"
                 ))],
                 Err((msg, _)) => vec![WorkerEvent::YoutubeCheckErr(msg)],
+            }
+        }
+        WorkerCmd::ActivateYoutubeOverride { raw } => {
+            let video_id = match parse_youtube_video_id_or_url(&raw) {
+                Ok(id) => id,
+                Err(msg) => return vec![WorkerEvent::YoutubeOverrideErr(msg)],
+            };
+            match call_pipe(pipe, Request::ActivateYoutubeOverride { video_id }) {
+                Ok(Response::YoutubeOverrideActivated { message, .. }) => vec![
+                    WorkerEvent::YoutubeOverrideDone(message),
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::YoutubeOverrideErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::YoutubeOverrideErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::YoutubeOverrideErr(msg)],
+            }
+        }
+        WorkerCmd::ActivateSteamOverride => {
+            match call_pipe(pipe, Request::ActivateSteamOverride) {
+                Ok(Response::SteamOverrideActivated { message, .. }) => vec![
+                    WorkerEvent::SteamOverrideDone(message),
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::SteamOverrideErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::SteamOverrideErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::SteamOverrideErr(msg)],
             }
         }
         WorkerCmd::EnableYoutubeGuard => {

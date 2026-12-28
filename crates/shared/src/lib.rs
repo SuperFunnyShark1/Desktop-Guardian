@@ -9,5 +9,6 @@ pub mod list_import;
 pub mod pipe;
 pub mod schema;
 pub mod service_info;
+pub mod steam_budget;
 pub mod url_path;
 pub mod youtube;

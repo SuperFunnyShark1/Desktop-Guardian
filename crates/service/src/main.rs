@@ -1,8 +1,10 @@
 mod dns_check;
 mod doh_policy;
 mod hosts_manager;
+mod net_time;
 mod process_enforcer;
 mod steam_cef;
+mod steam_game_tracker;
 mod steam_watcher;
 mod youtube_fetch;
 mod youtube_guard;
@@ -36,8 +38,10 @@ use shared::list_import::{large_list_warning, DEFAULT_MAX_DOMAINS};
 use shared::pipe::{run_pipe_server, wake_pipe_server};
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
+use shared::steam_budget::SteamWatchBudget;
 use shared::url_path::normalize_url_path;
 use shared::youtube::{YoutubeBudgetStatus, YoutubeWatchBudget};
+use steam_game_tracker::SteamGameTracker;
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
 
 const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
@@ -356,6 +360,11 @@ struct GuardState {
     config: BlocklistConfig,
     config_hmac_valid: bool,
     youtube_budget: YoutubeWatchBudget,
+    steam_budget: SteamWatchBudget,
+    steam_games: SteamGameTracker,
+    last_steam_game_poll: Instant,
+    last_steam_budget_save: Instant,
+    enforce_steam_games: bool,
     challenges: ChallengeManager,
     tokens: TokenStore,
     hosts: HostsManager,
@@ -388,6 +397,21 @@ impl GuardState {
         if youtube_budget.refresh_window(now) {
             log_line("[youtube-budget] 6-hour watch window expired on startup; counter reset to 0s.");
             let _ = save_youtube_budget_files(&budget_path, &budget_backup_path, &key, &youtube_budget);
+        }
+
+        let steam_budget_path = cfg.data_dir.join("steam_budget.json");
+        let steam_budget_backup_path = cfg.data_dir.join("steam_budget.backup.json");
+        let mut steam_budget =
+            load_steam_budget_with_backup(&steam_budget_path, &steam_budget_backup_path, &key)?;
+        steam_budget.normalize_policy();
+        if steam_budget.refresh_window(now) {
+            log_line("[steam-budget] 6-hour gaming window expired on startup; counter reset to 0s.");
+            let _ = save_steam_budget_files(
+                &steam_budget_path,
+                &steam_budget_backup_path,
+                &key,
+                &steam_budget,
+            );
         }
 
         let hosts_backup_path = cfg.data_dir.join("hosts.backup.json");
@@ -441,6 +465,11 @@ impl GuardState {
             config,
             config_hmac_valid,
             youtube_budget,
+            steam_budget,
+            steam_games: SteamGameTracker::new(),
+            last_steam_game_poll: Instant::now(),
+            last_steam_budget_save: Instant::now(),
+            enforce_steam_games: cfg.enforce,
             challenges: ChallengeManager::new(Box::new(JsonBankChallenge::embedded())),
             tokens: TokenStore::default(),
             hosts,
@@ -508,6 +537,25 @@ impl GuardState {
             &self.youtube_budget_backup_path(),
             &self.key,
             &self.youtube_budget,
+        )
+    }
+
+    fn steam_budget_path(&self) -> PathBuf {
+        self.data_dir.join("steam_budget.json")
+    }
+
+    fn steam_budget_backup_path(&self) -> PathBuf {
+        self.data_dir.join("steam_budget.backup.json")
+    }
+
+    fn save_steam_budget(&mut self) -> io::Result<()> {
+        self.steam_budget.updated_at = unix_now_secs();
+        self.last_steam_budget_save = Instant::now();
+        save_steam_budget_files(
+            &self.steam_budget_path(),
+            &self.steam_budget_backup_path(),
+            &self.key,
+            &self.steam_budget,
         )
     }
 
@@ -663,6 +711,13 @@ impl GuardState {
             }
         }
 
+        if self.steam_budget.refresh_window(now) {
+            log_line("[steam-budget] 6-hour gaming window or weekend pass expired; refreshed.");
+            if let Err(e) = self.save_steam_budget() {
+                log_error(&format!("[steam-budget] Failed to persist window reset: {e}"));
+            }
+        }
+
         let paused = self.paused_until(now).is_some();
         self.sync_hosts(paused);
         self.sync_doh(paused);
@@ -688,7 +743,83 @@ impl GuardState {
     }
 
     fn poll_processes(&mut self) {
-        let paused = self.paused_until(unix_now_secs()).is_some();
+        let now_unix = unix_now_secs();
+        let now_inst = Instant::now();
+        let delta_secs = now_inst
+            .duration_since(self.last_steam_game_poll)
+            .as_secs()
+            .min(shared::steam_budget::MAX_STEAM_DELTA_SECS_PER_CALL);
+        self.last_steam_game_poll = now_inst;
+
+        let paused = self.paused_until(now_unix).is_some();
+        let steam_reset = self.steam_budget.refresh_window(now_unix);
+        if steam_reset {
+            log_line("[steam-budget] 6-hour gaming window or weekend pass expired; refreshed.");
+            if let Err(e) = self.save_steam_budget() {
+                log_error(&format!("[steam-budget] Failed to persist refresh: {e}"));
+            }
+        }
+
+        match self.steam_games.poll() {
+            Ok(Some(active_game)) => {
+                if !paused {
+                    let was_blocking = self.steam_budget.status_at(now_unix, None).blocking_active;
+                    let changed = self.steam_budget.record_play_secs(delta_secs, now_unix);
+                    let status = self
+                        .steam_budget
+                        .status_at(now_unix, Some(active_game.game_name.clone()));
+
+                    if !was_blocking && status.blocking_active {
+                        log_line(&format!(
+                            "[steam-budget] Steam gaming limit reached ({} / {}, game='{}'); blocking active until unix {:?}.",
+                            YoutubeBudgetStatus::format_duration_mm_ss(status.used_secs),
+                            YoutubeBudgetStatus::format_duration_mm_ss(status.limit_secs),
+                            active_game.game_name,
+                            status.resets_at
+                        ));
+                    }
+
+                    if changed
+                        && (status.blocking_active
+                            || self.last_steam_budget_save.elapsed() >= Duration::from_secs(6))
+                    {
+                        if let Err(e) = self.save_steam_budget() {
+                            log_error(&format!("[steam-budget] Failed to persist budget: {e}"));
+                        }
+                    }
+
+                    if status.blocking_active && !active_game.pids.is_empty() {
+                        if self.enforce_steam_games {
+                            for (pid, exe, err) in
+                                SteamGameTracker::terminate_game_pids(&active_game.pids)
+                            {
+                                if let Some(msg) = err {
+                                    log_error(&format!(
+                                        "[steam-budget] Failed to terminate game '{}' ({exe}, pid={pid}): {msg}",
+                                        active_game.game_name
+                                    ));
+                                } else {
+                                    log_line(&format!(
+                                        "[steam-budget] Terminated Steam game '{}' ({exe}, pid={pid}) — gaming limit reached.",
+                                        active_game.game_name
+                                    ));
+                                }
+                            }
+                        } else {
+                            log_line(&format!(
+                                "[steam-budget] DRY-RUN would terminate Steam game '{}' ({:?}) — gaming limit reached.",
+                                active_game.game_name, active_game.pids
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log_error(&format!("[steam-budget] Steam game scan error: {e}"));
+            }
+        }
+
         let steam_running = self.steam.snapshot().running;
         let cef_events = self
             .steam_cef
@@ -820,6 +951,9 @@ impl GuardState {
                     youtube_guard_errors: yt.errors,
                     youtube_recent_evals: yt.recent_evals.clone(),
                     youtube_budget: self.youtube_budget.status_at(now),
+                    steam_budget: self
+                        .steam_budget
+                        .status_at(now, self.steam_games.current_game_name()),
                 })
             }
             Request::AddDomain { domain } => match normalize_domain(&domain) {
@@ -1270,6 +1404,35 @@ impl GuardState {
                 }
                 Response::YoutubeBudget(status)
             }
+            Request::ActivateYoutubeOverride { video_id } => {
+                let now = unix_now_secs();
+                match self.youtube_budget.activate_override(&video_id, now) {
+                    Ok(budget) => {
+                        if let Err(e) = self.save_youtube_budget() {
+                            log_error(&format!(
+                                "[youtube-budget] Failed to persist override: {e}"
+                            ));
+                        }
+                        let msg = format!(
+                            "YouTube 1-video override enabled for '{video_id}'. Next override in 4 days."
+                        );
+                        log_line(&format!("[youtube-budget] {msg}"));
+                        Response::YoutubeOverrideActivated {
+                            budget,
+                            message: msg,
+                        }
+                    }
+                    Err(msg) => Response::Error {
+                        code: "override_rejected".to_string(),
+                        message: msg,
+                    },
+                }
+            }
+            Request::ActivateSteamOverride => Response::Error {
+                code: "internal_error".to_string(),
+                message: "ActivateSteamOverride must be handled outside GuardState lock"
+                    .to_string(),
+            },
             Request::EvaluateYoutubeVideo { .. } => Response::Error {
                 code: "internal_error".to_string(),
                 message: "EvaluateYoutubeVideo must be handled outside GuardState lock".to_string(),
@@ -1433,6 +1596,91 @@ fn load_youtube_budget_with_backup(
     }
 }
 
+fn read_signed_steam_budget(path: &Path, key: &[u8]) -> Result<SteamWatchBudget, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let env: SignedEnvelope =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid envelope JSON: {e}"))?;
+    env.open(key).map_err(|e| format!("HMAC failed: {e}"))
+}
+
+fn save_steam_budget_files(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+    budget: &SteamWatchBudget,
+) -> io::Result<()> {
+    let envelope = SignedEnvelope::seal(key, budget)?;
+    let json = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes = json.as_bytes();
+    write_atomic(path, bytes)?;
+    write_atomic(backup_path, bytes)?;
+    Ok(())
+}
+
+enum SteamBudgetCheck {
+    Valid(SteamWatchBudget),
+    RestoredFromBackup(SteamWatchBudget),
+    Invalid(String),
+}
+
+fn verify_or_restore_steam_budget(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+) -> SteamBudgetCheck {
+    match read_signed_steam_budget(path, key) {
+        Ok(b) => SteamBudgetCheck::Valid(b),
+        Err(primary_err) => match read_signed_steam_budget(backup_path, key) {
+            Ok(backup_b) => {
+                if let Ok(backup_raw) = fs::read(backup_path) {
+                    let _ = write_atomic(path, &backup_raw);
+                }
+                SteamBudgetCheck::RestoredFromBackup(backup_b)
+            }
+            Err(backup_err) => SteamBudgetCheck::Invalid(format!(
+                "primary ({primary_err}); backup ({backup_err})"
+            )),
+        },
+    }
+}
+
+fn load_steam_budget_with_backup(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+) -> io::Result<SteamWatchBudget> {
+    if !path.exists() && !backup_path.exists() {
+        let mut budget = SteamWatchBudget::default();
+        budget.updated_at = unix_now_secs();
+        save_steam_budget_files(path, backup_path, key, &budget)?;
+        return Ok(budget);
+    }
+
+    match verify_or_restore_steam_budget(path, backup_path, key) {
+        SteamBudgetCheck::Valid(b) => {
+            if !backup_path.exists() {
+                if let Ok(raw) = fs::read(path) {
+                    let _ = write_atomic(backup_path, &raw);
+                }
+            }
+            Ok(b)
+        }
+        SteamBudgetCheck::RestoredFromBackup(b) => {
+            log_line(
+                "[steam-budget] Restored steam_budget.json from HMAC-verified backup on startup.",
+            );
+            Ok(b)
+        }
+        SteamBudgetCheck::Invalid(msg) => {
+            log_error(&format!(
+                "[steam-budget] HMAC verification failed ({msg}); starting with fresh 0s budget."
+            ));
+            Ok(SteamWatchBudget::default())
+        }
+    }
+}
+
 fn spawn_background_loop(
     state: Arc<Mutex<GuardState>>,
     check_interval: Duration,
@@ -1582,6 +1830,40 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
             }
             let verdict = pipe_yt.evaluate(video_id);
             return ResponseEnvelope::new(Response::YoutubeVerdict(verdict));
+        }
+
+        if matches!(req.request, Request::ActivateSteamOverride) {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            // Fetch internet time OUTSIDE GuardState lock.
+            let clock = net_time::current_local_clock_internet_first();
+            return match pipe_state.lock() {
+                Ok(mut guard) => match guard.steam_budget.activate_override(clock) {
+                    Ok((mut budget, message)) => {
+                        budget.playing_game = guard.steam_games.current_game_name();
+                        if let Err(e) = guard.save_steam_budget() {
+                            log_error(&format!("[steam-budget] Failed to persist override: {e}"));
+                        }
+                        log_line(&format!("[steam-budget] {message}"));
+                        ResponseEnvelope::new(Response::SteamOverrideActivated { budget, message })
+                    }
+                    Err(message) => ResponseEnvelope::new(Response::Error {
+                        code: "override_rejected".to_string(),
+                        message,
+                    }),
+                },
+                Err(_) => ResponseEnvelope::new(Response::Error {
+                    code: "internal_error".to_string(),
+                    message: "service state lock poisoned".to_string(),
+                }),
+            };
         }
 
         match pipe_state.lock() {
@@ -1899,6 +2181,33 @@ mod tests {
         assert!(after_6h.refresh_window(t0 + 21_600));
         assert_eq!(after_6h.used_secs, 0);
         assert!(!after_6h.status_at(t0 + 21_600).blocking_active);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steam_budget_persists_and_restores_tamper() {
+        let nonce = generate_nonce_hex().unwrap();
+        let dir = std::env::temp_dir().join(format!("dg-steam-budget-test-{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        let key = generate_key().unwrap();
+        let path = dir.join("steam_budget.json");
+        let backup = dir.join("steam_budget.backup.json");
+
+        let t0 = 3_000_000u64;
+        let mut budget = load_steam_budget_with_backup(&path, &backup, &key).unwrap();
+        budget.normalize_policy();
+        for i in 0..240 {
+            budget.record_play_secs(10, t0 + i * 10);
+        }
+        assert!(budget.status_at(t0 + 2400, None).blocking_active);
+        save_steam_budget_files(&path, &backup, &key, &budget).unwrap();
+
+        let orig = fs::read_to_string(&path).unwrap();
+        fs::write(&path, orig.replace("2400", "0")).unwrap();
+        let restored = load_steam_budget_with_backup(&path, &backup, &key).unwrap();
+        assert_eq!(restored.used_secs, 2400);
+        assert!(restored.status_at(t0 + 2400, None).blocking_active);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,7 @@ enum Page {
     UrlPaths,
     Keywords,
     YoutubeGuard,
+    SteamGuard,
     Pause,
     Uninstall,
     Challenge,
@@ -85,6 +86,13 @@ struct GuardGuiApp {
     yt_check_busy: bool,
     yt_last_verdict: Option<YoutubeEvalRecord>,
     yt_check_err: Option<String>,
+    yt_override_input: String,
+    yt_override_busy: bool,
+    yt_override_feedback: Option<(String, Color32)>,
+
+    // Steam Games Guard view
+    steam_override_busy: bool,
+    steam_override_feedback: Option<(String, Color32)>,
 
     // Pause view
     pause_minutes: u32,
@@ -181,6 +189,11 @@ impl GuardGuiApp {
             yt_check_busy: false,
             yt_last_verdict: None,
             yt_check_err: None,
+            yt_override_input: String::new(),
+            yt_override_busy: false,
+            yt_override_feedback: None,
+            steam_override_busy: false,
+            steam_override_feedback: None,
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
             challenge: None,
@@ -270,6 +283,23 @@ impl GuardGuiApp {
                 WorkerEvent::YoutubeCheckErr(msg) => {
                     self.yt_check_busy = false;
                     self.yt_check_err = Some(msg);
+                }
+                WorkerEvent::YoutubeOverrideDone(msg) => {
+                    self.yt_override_busy = false;
+                    self.yt_override_input.clear();
+                    self.yt_override_feedback = Some((msg, theme::STATUS_GREEN));
+                }
+                WorkerEvent::YoutubeOverrideErr(msg) => {
+                    self.yt_override_busy = false;
+                    self.yt_override_feedback = Some((msg, theme::STATUS_RED));
+                }
+                WorkerEvent::SteamOverrideDone(msg) => {
+                    self.steam_override_busy = false;
+                    self.steam_override_feedback = Some((msg, theme::STATUS_GREEN));
+                }
+                WorkerEvent::SteamOverrideErr(msg) => {
+                    self.steam_override_busy = false;
+                    self.steam_override_feedback = Some((msg, theme::STATUS_RED));
                 }
                 WorkerEvent::YoutubeGuardToggled { enabled } => {
                     self.banner = Some((
@@ -395,6 +425,7 @@ impl GuardGuiApp {
             (Page::UrlPaths, "URL Paths"),
             (Page::Keywords, "Keywords"),
             (Page::YoutubeGuard, "YouTube AI"),
+            (Page::SteamGuard, "Steam Games"),
             (Page::Pause, "Pause"),
             (Page::Uninstall, "Uninstall"),
         ];
@@ -700,6 +731,33 @@ impl GuardGuiApp {
                         st.process_terminations, st.process_interval_secs
                     ),
                 );
+            }
+            {
+                let now_unix = unix_now_secs();
+                let (used_secs, limit_reached, _) = st.steam_budget.effective_at(now_unix);
+                let override_active = st
+                    .steam_budget
+                    .override_until
+                    .is_some_and(|u| now_unix < u);
+                let (st_label, st_color) = if override_active {
+                    ("Override", theme::ACCENT_LIGHT)
+                } else if limit_reached {
+                    ("Limit Reached", theme::STATUS_RED)
+                } else if st.steam_budget.playing_game.is_some() {
+                    ("Playing", theme::STATUS_GREEN)
+                } else {
+                    ("Ready", theme::TEXT_MUTED)
+                };
+                let used_m = used_secs / 60;
+                let limit_m = st.steam_budget.limit_secs / 60;
+                let sub = if let Some(game) = &st.steam_budget.playing_game {
+                    format!("{used_m}m / {limit_m}m • {game}")
+                } else if limit_reached {
+                    format!("{used_m}m / {limit_m}m — blocking games")
+                } else {
+                    format!("{used_m}m / {limit_m}m played")
+                };
+                theme::stat_card(ui, card_w, "Steam Games", st_label, st_color, &sub);
             }
             if !st.youtube_guard_status.is_empty() {
                 let now_unix = unix_now_secs();
@@ -1475,6 +1533,96 @@ impl GuardGuiApp {
         ui.add_space(10.0);
         theme::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("1-Video Override (Once Every 4 Days)").strong());
+            ui.label(
+                RichText::new(
+                    "When your 40-minute YouTube budget is maxed out, allow one specific video for the rest of the current 6-hour window. Usable once every 4 days.",
+                )
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+            );
+            ui.add_space(6.0);
+            if let Some(ov_id) = &budget.override_video_id {
+                if budget.is_video_overridden_at(ov_id, now_unix) {
+                    theme::chip(
+                        ui,
+                        &format!("Active override: {ov_id}"),
+                        theme::STATUS_GREEN,
+                    );
+                    ui.add_space(4.0);
+                }
+            }
+            if !budget.override_available {
+                if let Some(avail) = budget.override_available_at {
+                    let rem = avail.saturating_sub(now_unix);
+                    theme::chip(
+                        ui,
+                        &format!(
+                            "Cooldown: {} remaining",
+                            YoutubeBudgetStatus::format_duration_days_hh_mm(rem)
+                        ),
+                        theme::STATUS_AMBER,
+                    );
+                    ui.add_space(4.0);
+                }
+            }
+            let last_unprod_id = recent.iter().find(|r| r.block).map(|r| r.video_id.clone());
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.yt_override_input)
+                        .hint_text("YouTube URL or 11-char video ID to allow...")
+                        .desired_width((ui.available_width() - 270.0).max(160.0)),
+                );
+                if ui
+                    .add_enabled(
+                        last_unprod_id.is_some(),
+                        egui::Button::new("Use Last Blocked").min_size(Vec2::new(115.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    if let Some(id) = last_unprod_id {
+                        self.yt_override_input = id;
+                    }
+                }
+                let can_override = !self.yt_override_busy
+                    && limit_reached
+                    && budget.override_available
+                    && !self.yt_override_input.trim().is_empty();
+                if theme::accent_button(
+                    ui,
+                    if self.yt_override_busy {
+                        "Activating..."
+                    } else {
+                        "Override 1 Video"
+                    },
+                    can_override,
+                )
+                .clicked()
+                {
+                    self.yt_override_busy = true;
+                    self.yt_override_feedback = None;
+                    self.worker.send(WorkerCmd::ActivateYoutubeOverride {
+                        raw: self.yt_override_input.clone(),
+                    });
+                }
+            });
+            if !limit_reached && budget.override_available {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Available once your 40-minute limit is reached.")
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
+                );
+            }
+            if let Some((msg, col)) = &self.yt_override_feedback {
+                ui.add_space(6.0);
+                theme::chip(ui, msg, *col);
+            }
+        });
+
+        ui.add_space(10.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Manual Video Check").strong());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1594,6 +1742,171 @@ impl GuardGuiApp {
                     ui.add_space(4.0);
                 }
             });
+    }
+
+    fn draw_steam_guard(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Steam Games Timer").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Tracks active Steam gameplay only (never counts while Steam is just open/idle). After 40 minutes inside a 6-hour window, active Steam game processes are closed without killing Steam itself.",
+            )
+            .color(theme::TEXT_MUTED)
+            .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        let now_unix = unix_now_secs();
+        let budget = self
+            .status
+            .as_ref()
+            .map(|s| s.steam_budget.clone())
+            .unwrap_or_default();
+        let (used_secs, limit_reached, remaining_window) = budget.effective_at(now_unix);
+        let weekend_pass_rem = budget
+            .override_until
+            .filter(|&u| now_unix < u)
+            .map(|u| u.saturating_sub(now_unix));
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (pill_label, pill_color) = if weekend_pass_rem.is_some() {
+                    ("WEEKEND OVERRIDE", theme::ACCENT_LIGHT)
+                } else if limit_reached {
+                    ("LIMIT REACHED", theme::STATUS_RED)
+                } else if budget.playing_game.is_some() {
+                    ("PLAYING", theme::STATUS_GREEN)
+                } else {
+                    ("IDLE", theme::TEXT_MUTED)
+                };
+                theme::status_pill(ui, pill_label, pill_color);
+                ui.add_space(6.0);
+                let game_text = match &budget.playing_game {
+                    Some(g) => format!("Active game: {g}"),
+                    None => "No Steam game running".to_string(),
+                };
+                ui.label(RichText::new(game_text).color(theme::TEXT_MUTED).size(12.0));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.loading_status,
+                            egui::Button::new("Refresh").min_size(Vec2::new(72.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.loading_status = true;
+                        self.last_status_refresh = Instant::now();
+                        self.worker.send(WorkerCmd::FetchStatus);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            let frac = if budget.limit_secs == 0 {
+                0.0_f32
+            } else {
+                (used_secs as f32 / budget.limit_secs as f32).clamp(0.0, 1.0)
+            };
+            let bar_color = if weekend_pass_rem.is_some() {
+                theme::ACCENT_LIGHT
+            } else if limit_reached {
+                theme::STATUS_RED
+            } else if frac >= 0.8 {
+                theme::STATUS_AMBER
+            } else {
+                theme::ACCENT_BLUE
+            };
+            let bar_text = if let Some(rem) = weekend_pass_rem {
+                format!(
+                    "Weekend override active — allowed until 11:00 PM ({} remaining)",
+                    YoutubeBudgetStatus::format_duration_hh_mm(rem)
+                )
+            } else if limit_reached {
+                format!(
+                    "{} / {} played — LIMIT REACHED (closing games)",
+                    YoutubeBudgetStatus::format_duration_mm_ss(used_secs),
+                    YoutubeBudgetStatus::format_duration_mm_ss(budget.limit_secs)
+                )
+            } else {
+                format!(
+                    "{} / {} played",
+                    YoutubeBudgetStatus::format_duration_mm_ss(used_secs),
+                    YoutubeBudgetStatus::format_duration_mm_ss(budget.limit_secs)
+                )
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .fill(bar_color)
+                    .text(bar_text),
+            );
+            ui.add_space(4.0);
+            let reset_text = match remaining_window {
+                Some(rem) => format!(
+                    "Resets in {} (6-hour window)",
+                    YoutubeBudgetStatus::format_duration_hh_mm(rem)
+                ),
+                None => "6-hour window starts when you launch a Steam game.".to_string(),
+            };
+            ui.label(RichText::new(reset_text).color(theme::TEXT_MUTED).size(11.5));
+        });
+
+        ui.add_space(10.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Weekly Steam Override (Once Every 7 Days)").strong());
+            ui.label(
+                RichText::new(
+                    "When your Steam timer hits its limit, activate once per week to add +1 hour. If activated on Friday or Saturday after 7:00 PM (checked via internet time, local fallback), you can play until 11:00 PM.",
+                )
+                .color(theme::TEXT_MUTED)
+                .size(11.5),
+            );
+            ui.add_space(8.0);
+            if !budget.override_available {
+                if let Some(avail) = budget.override_available_at {
+                    let rem = avail.saturating_sub(now_unix);
+                    theme::chip(
+                        ui,
+                        &format!(
+                            "Cooldown: {} remaining",
+                            YoutubeBudgetStatus::format_duration_days_hh_mm(rem)
+                        ),
+                        theme::STATUS_AMBER,
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+            let can_override =
+                !self.steam_override_busy && limit_reached && budget.override_available;
+            if theme::accent_button(
+                ui,
+                if self.steam_override_busy {
+                    "Checking time & activating..."
+                } else {
+                    "Activate Weekly Override"
+                },
+                can_override,
+            )
+            .clicked()
+            {
+                self.steam_override_busy = true;
+                self.steam_override_feedback = None;
+                self.worker.send(WorkerCmd::ActivateSteamOverride);
+            }
+            if !limit_reached && budget.override_available {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Available once your current Steam limit is reached.")
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
+                );
+            }
+            if let Some((msg, col)) = &self.steam_override_feedback {
+                ui.add_space(6.0);
+                theme::chip(ui, msg, *col);
+            }
+        });
     }
 
     fn draw_pause(&mut self, ui: &mut egui::Ui) {
@@ -1908,7 +2221,10 @@ impl eframe::App for GuardGuiApp {
 
         self.poll_events();
 
-        if matches!(self.page, Page::Overview | Page::YoutubeGuard) {
+        if matches!(
+            self.page,
+            Page::Overview | Page::YoutubeGuard | Page::SteamGuard
+        ) {
             ctx.request_repaint_after(Duration::from_secs(3));
             if !self.loading_status && self.last_status_refresh.elapsed() >= Duration::from_secs(3)
             {
@@ -1954,6 +2270,7 @@ impl eframe::App for GuardGuiApp {
                     Page::UrlPaths => self.draw_url_paths(ui),
                     Page::Keywords => self.draw_keywords(ui),
                     Page::YoutubeGuard => self.draw_youtube_guard(ui),
+                    Page::SteamGuard => self.draw_steam_guard(ui),
                     Page::Pause => self.draw_pause(ui),
                     Page::Uninstall => self.draw_uninstall(ui),
                     Page::Challenge => self.draw_challenge(ctx, ui),

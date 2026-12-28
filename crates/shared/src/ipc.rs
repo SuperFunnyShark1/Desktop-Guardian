@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::challenge::{ChallengePrompt, ProtectedAction};
 use crate::schema::unix_now_secs;
+use crate::steam_budget::SteamBudgetStatus;
 use crate::youtube::{YoutubeBudgetStatus, YoutubeEvalRecord};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\DesktopGuardian";
@@ -68,6 +69,10 @@ pub enum Request {
         #[serde(default)]
         video_id: Option<String>,
     },
+    ActivateYoutubeOverride {
+        video_id: String,
+    },
+    ActivateSteamOverride,
     SetYoutubeGuardEnabled {
         enabled: bool,
         #[serde(default)]
@@ -148,6 +153,8 @@ pub struct ServiceStatus {
     pub youtube_recent_evals: Vec<YoutubeEvalRecord>,
     #[serde(default)]
     pub youtube_budget: YoutubeBudgetStatus,
+    #[serde(default)]
+    pub steam_budget: SteamBudgetStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,6 +213,14 @@ pub enum Response {
     },
     YoutubeVerdict(YoutubeEvalRecord),
     YoutubeBudget(YoutubeBudgetStatus),
+    YoutubeOverrideActivated {
+        budget: YoutubeBudgetStatus,
+        message: String,
+    },
+    SteamOverrideActivated {
+        budget: SteamBudgetStatus,
+        message: String,
+    },
     YoutubeGuardUpdated {
         enabled: bool,
     },
