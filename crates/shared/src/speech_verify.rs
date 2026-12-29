@@ -622,9 +622,9 @@ mod tests {
     #[test]
     fn passes_exact_and_minor_stt_quirk_transcripts() {
         let cfg = SpeechVerifyConfig::default();
-        let expected = "Trust in Yahweh with all your heart, and don't lean on your own understanding.";
+        let expected = "Trust in God with all your heart, and don't lean on your own understanding.";
         let out = mk_out(
-            "trust in yahwe with all your heart and do not lean on your own understnding",
+            "trust in god with all your heart and do not lean on your own understnding",
             7000,
             Some(0.75),
         );
@@ -639,8 +639,8 @@ mod tests {
         let cfg = SpeechVerifyConfig::default();
         assert!((cfg.speech_match_threshold - 0.72).abs() < f32::EPSILON);
         // 12 expected words, 9 matched = 0.75 (passes at 0.72, would have failed at 0.82).
-        let expected = "Trust in Yahweh with all your heart and do not lose hope";
-        let out = mk_out("trust in yahweh with heart and do lose hope", 5000, Some(0.65));
+        let expected = "Trust in God with all your heart and do not lose hope";
+        let out = mk_out("trust in god with heart and do lose hope", 5000, Some(0.65));
         let res = verify_spoken_quote(expected, Some(7000), &out, &cfg);
         assert!(res.passed, "expected 75% accented transcript to pass: {res:?}");
         assert!(res.matched_ratio >= 0.72 && res.matched_ratio < 0.82);

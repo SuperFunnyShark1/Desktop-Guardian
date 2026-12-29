@@ -41,7 +41,7 @@ mod win_time {
 
     fn fetch_https_utc_systemtime(host: &str) -> Option<SYSTEMTIME> {
         unsafe {
-            let ua_w = to_wide_null("DesktopGuardian/0.1");
+            let ua_w = to_wide_null("DesktopGuardian/1.0");
             let session = WinHttpOpen(
                 ua_w.as_ptr(),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

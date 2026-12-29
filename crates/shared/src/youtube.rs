@@ -16,24 +16,145 @@ const YOUTUBE_HOSTS: &[&str] = &[
     "www.youtube-nocookie.com",
 ];
 
-/// Returns `true` if `id` is a valid 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
-pub fn is_valid_youtube_video_id(id: &str) -> bool {
-    id.len() == YOUTUBE_VIDEO_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+/// Curated YouTube proxy front-ends, web downloaders, and desktop client portals
+/// automatically blocked via `hosts` and the browser watcher when YouTube AI
+/// Guard is enabled.
+///
+/// NOTE: Must NEVER include `youtube.com`, `www.youtube.com`, `youtu.be`,
+/// `i.ytimg.com`, or `googlevideo.com` so `youtube_fetch.rs` and allowed
+/// educational videos continue working.
+pub const YOUTUBE_PROXY_DOMAINS: &[&str] = &[
+    "yewtu.be",
+    "invidious.io",
+    "redirect.invidious.io",
+    "invidious.nerdvpn.de",
+    "inv.nadeko.net",
+    "invidious.jing.rocks",
+    "iv.ggtyler.dev",
+    "inv.tux.pizza",
+    "vid.puffyan.us",
+    "invidious.fdn.fr",
+    "invidious.perennialte.ch",
+    "invidious.privacyredirect.com",
+    "inv.vern.cc",
+    "yt.artemislena.eu",
+    "yt.cdaut.de",
+    "invidious.protokolla.fi",
+    "invidious.drgns.space",
+    "invidious.einfachzocken.eu",
+    "iv.melmac.space",
+    "invidious.private.coffee",
+    "inv.us.projectsegfau.lt",
+    "invidious.org",
+    "piped.video",
+    "piped.kavin.rocks",
+    "piped.adminforge.de",
+    "piped.privacydev.net",
+    "piped.projectsegfau.lt",
+    "piped.smnz.de",
+    "piped.mha.fi",
+    "piped.lunar.icu",
+    "piped.hostux.net",
+    "piped.syncpundit.io",
+    "skipcut.com",
+    "poketube.fun",
+    "viewpure.com",
+    "safeshare.tv",
+    "video.link",
+    "hooktube.com",
+    "cloudtube.cadence.moe",
+    "materialious.com",
+    "cobalt.tools",
+    "y2mate.com",
+    "ssyoutube.com",
+    "savefrom.net",
+    "en.savefrom.net",
+    "9xbuddy.com",
+    "loader.to",
+    "freetubeapp.io",
+    "grayjay.app",
+];
+
+/// Complete YouTube infrastructure domains added only if the user explicitly
+/// places `youtube.com` into their blocked domains list.
+pub const YOUTUBE_INFRA_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "youtubei.googleapis.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "i.ytimg.com",
+    "s.ytimg.com",
+    "yt3.ggpht.com",
+];
+
+const PROXY_SAFE_EXCLUDED_HOSTS: &[&str] = &[
+    "github.com",
+    "gitlab.com",
+    "google.com",
+    "reddit.com",
+    "wikipedia.org",
+    "stackoverflow.com",
+    "docs.rs",
+    "crates.io",
+];
+
+const PROXY_HOST_TOKENS: &[&str] = &[
+    "invidious",
+    "yewtu",
+    "piped",
+    "poketube",
+    "skipcut",
+    "cloudtube",
+    "materialious",
+    "hooktube",
+];
+
+/// Builds the effective domain list synced to the Windows `hosts` file.
+///
+/// Merges `YOUTUBE_PROXY_DOMAINS` automatically when `youtube_guard_enabled`
+/// is active, and expands `YOUTUBE_INFRA_DOMAINS` if `youtube.com` is in
+/// `user_domains`. Never blocks `youtube.com` or `i.ytimg.com` unless
+/// explicitly configured by the user.
+pub fn expand_effective_blocked_domains(
+    user_domains: &[String],
+    youtube_guard_enabled: bool,
+) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut user_blocks_youtube = false;
+
+    for raw in user_domains {
+        if let Ok(norm) = crate::domain::normalize_domain(raw) {
+            if norm == "youtube.com" {
+                user_blocks_youtube = true;
+            }
+            set.insert(norm);
+        }
+    }
+
+    if youtube_guard_enabled {
+        for &proxy in YOUTUBE_PROXY_DOMAINS {
+            if let Ok(norm) = crate::domain::normalize_domain(proxy) {
+                set.insert(norm);
+            }
+        }
+    }
+
+    if user_blocks_youtube {
+        for &infra in YOUTUBE_INFRA_DOMAINS {
+            if let Ok(norm) = crate::domain::normalize_domain(infra) {
+                set.insert(norm);
+            }
+        }
+    }
+
+    set.into_iter().collect()
 }
 
-/// Extracts an 11-character YouTube video ID from a browser address-bar URL.
-///
-/// Accepts optional `http://` / `https://` schemes and supports:
-/// - `youtube.com/watch?v=<id>` (and `www.`, `m.`, `music.`, `youtube-nocookie.com`)
-/// - `youtube.com/shorts/<id>`, `/live/<id>`, `/embed/<id>`
-/// - `youtu.be/<id>`
-///
-/// Returns `None` for non-video YouTube pages (`/`, `/results`, `/feed/*`, `/@channel`,
-/// `/playlist?list=...`) and non-YouTube domains.
-pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+fn split_host_and_rest(raw_url: &str) -> Option<(String, &str)> {
     let mut s = raw_url.trim();
     if s.is_empty() || s.chars().any(char::is_whitespace) {
         return None;
@@ -47,7 +168,6 @@ pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
         s = &s[pos + 3..];
     }
 
-    // Strip fragment before parsing path/query
     if let Some(pos) = s.find('#') {
         s = &s[..pos];
     }
@@ -76,18 +196,86 @@ pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
     };
 
     let host = host_no_port.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    Some((host, rest))
+}
+
+fn host_matches_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
+}
+
+/// Returns `true` when `host` is a known or heuristic YouTube proxy front-end,
+/// web downloader, or client portal.
+pub fn is_youtube_proxy_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let clean = clean.strip_prefix("www.").unwrap_or(&clean);
+    if clean.is_empty() || !clean.contains('.') {
+        return false;
+    }
+    if PROXY_SAFE_EXCLUDED_HOSTS
+        .iter()
+        .any(|safe| host_matches_domain_or_subdomain(clean, safe))
+    {
+        return false;
+    }
+    if YOUTUBE_PROXY_DOMAINS
+        .iter()
+        .any(|proxy| host_matches_domain_or_subdomain(clean, proxy))
+    {
+        return true;
+    }
+    if clean.starts_with("inv.") || clean.starts_with("piped.") {
+        return true;
+    }
+    PROXY_HOST_TOKENS.iter().any(|tok| clean.contains(tok))
+}
+
+/// Returns `true` when `raw_url` points to a YouTube proxy front-end or web downloader.
+pub fn is_youtube_proxy_url(raw_url: &str) -> bool {
+    let Some((host, _)) = split_host_and_rest(raw_url) else {
+        return false;
+    };
+    is_youtube_proxy_host(&host)
+}
+
+/// Returns `true` if `id` is a valid 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
+pub fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == YOUTUBE_VIDEO_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts an 11-character YouTube video ID from a browser address-bar URL.
+///
+/// Accepts optional `http://` / `https://` schemes and supports:
+/// - `youtube.com/watch?v=<id>` (and `www.`, `m.`, `music.`, `youtube-nocookie.com`)
+/// - `youtube.com/shorts/<id>`, `/live/<id>`, `/embed/<id>`, `/v/<id>`, `/e/<id>`
+/// - `youtu.be/<id>` (and `m.youtu.be/<id>`)
+/// - Known/heuristic YouTube proxy front-ends (Invidious/Piped `/watch?v=<id>`,
+///   `/shorts/<id>`, `/live/<id>`, `/embed/<id>`, `/v/<id>`, `/latest_version?id=<id>`)
+///
+/// Returns `None` for non-video YouTube pages (`/`, `/results`, `/feed/*`, `/@channel`,
+/// `/playlist?list=...`) and non-YouTube domains.
+pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    let (host, rest) = split_host_and_rest(raw_url)?;
 
     let (path, query) = match rest.find('?') {
         Some(pos) => (&rest[..pos], &rest[pos + 1..]),
         None => (rest, ""),
     };
 
-    if host == "youtu.be" {
+    if host == "youtu.be" || host == "m.youtu.be" {
         let seg = path.trim_start_matches('/').split('/').next()?;
         return is_valid_youtube_video_id(seg).then(|| seg.to_string());
     }
 
-    if !YOUTUBE_HOSTS.iter().any(|h| *h == host) {
+    let is_official_yt = YOUTUBE_HOSTS.iter().any(|h| *h == host);
+    let is_proxy_yt = !is_official_yt && is_youtube_proxy_host(&host);
+    if !is_official_yt && !is_proxy_yt {
         return None;
     }
 
@@ -107,7 +295,21 @@ pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
         return None;
     }
 
-    for prefix in ["/shorts/", "/live/", "/embed/"] {
+    if is_proxy_yt && trimmed_path.eq_ignore_ascii_case("/latest_version") {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "id" {
+                    let id = v.trim();
+                    if is_valid_youtube_video_id(id) {
+                        return Some(id.to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    for prefix in ["/shorts/", "/live/", "/embed/", "/v/", "/e/"] {
         if path.len() > prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(prefix) {
             let seg = path[prefix.len()..].split('/').next()?;
             return is_valid_youtube_video_id(seg).then(|| seg.to_string());
@@ -497,6 +699,50 @@ mod tests {
         );
         assert_eq!(extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc"), id);
         assert_eq!(extract_youtube_video_id("youtu.be/dQw4w9WgXcQ"), id);
+        assert_eq!(extract_youtube_video_id("https://m.youtu.be/dQw4w9WgXcQ"), id);
+        assert_eq!(extract_youtube_video_id("https://www.youtube.com/v/dQw4w9WgXcQ"), id);
+        assert_eq!(extract_youtube_video_id("https://www.youtube.com/e/dQw4w9WgXcQ"), id);
+        assert_eq!(extract_youtube_video_id("https://yewtu.be/watch?v=dQw4w9WgXcQ"), id);
+        assert_eq!(extract_youtube_video_id("https://piped.video/watch?v=dQw4w9WgXcQ"), id);
+        assert_eq!(
+            extract_youtube_video_id("https://invidious.custom-mirror.org/latest_version?id=dQw4w9WgXcQ"),
+            id
+        );
+    }
+
+    #[test]
+    fn expands_effective_blocked_domains_safely() {
+        // When YT guard is off and user list is empty -> empty
+        assert!(expand_effective_blocked_domains(&[], false).is_empty());
+
+        // When YT guard is on and user list is empty -> includes proxies, NEVER youtube.com or i.ytimg.com
+        let effective = expand_effective_blocked_domains(&[], true);
+        assert!(effective.contains(&"yewtu.be".to_string()));
+        assert!(effective.contains(&"piped.video".to_string()));
+        assert!(effective.contains(&"skipcut.com".to_string()));
+        assert!(!effective.contains(&"youtube.com".to_string()));
+        assert!(!effective.contains(&"i.ytimg.com".to_string()));
+        assert!(!effective.contains(&"googlevideo.com".to_string()));
+
+        // When user explicitly blocks youtube.com -> expands full infra
+        let strict = expand_effective_blocked_domains(&["youtube.com".to_string()], true);
+        assert!(strict.contains(&"youtube.com".to_string()));
+        assert!(strict.contains(&"i.ytimg.com".to_string()));
+        assert!(strict.contains(&"youtubei.googleapis.com".to_string()));
+        assert!(strict.contains(&"googlevideo.com".to_string()));
+        assert!(strict.contains(&"yewtu.be".to_string()));
+    }
+
+    #[test]
+    fn detects_proxy_hosts_without_false_positives() {
+        assert!(is_youtube_proxy_url("https://yewtu.be/watch?v=dQw4w9WgXcQ"));
+        assert!(is_youtube_proxy_url("https://sub.piped.video/trending"));
+        assert!(is_youtube_proxy_url("https://invidious.example.net/search"));
+        assert!(is_youtube_proxy_url("https://inv.somehost.org/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_youtube_proxy_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_youtube_proxy_url("https://github.com/iv-org/invidious"));
+        assert!(!is_youtube_proxy_url("https://www.google.com/search?q=invidious"));
+        assert!(!is_youtube_proxy_url("https://docs.rs/"));
     }
 
     #[test]

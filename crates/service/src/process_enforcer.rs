@@ -1,9 +1,150 @@
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::pe_meta::{PeMetaCache, PeVersionMetadata};
 
 /// Built-in Tor runtime executables terminated unconditionally when protection
 /// is active (case-insensitive basename match).
 pub const BUILTIN_TOR_EXES: &[&str] = &["tor.exe", "lyrebird.exe"];
+
+/// Built-in desktop YouTube-bypass clients, wrapper apps, and downloaders
+/// terminated when YouTube AI Guard is active and unpaused.
+pub const BUILTIN_YOUTUBE_BYPASS_EXES: &[&str] = &[
+    "freetube.exe",
+    "grayjay.exe",
+    "grayjay.desktop.exe",
+    "vacuumtube.exe",
+    "materialious.exe",
+    "minitube.exe",
+    "smtube.exe",
+    "plasmatube.exe",
+    "youtube-music.exe",
+    "ytmdesktop.exe",
+    "youtube music.exe",
+    "youtube music desktop app.exe",
+    "pear-desktop.exe",
+    "mytube.exe",
+    "awesometube.exe",
+    "tubecast.exe",
+    "yt-dlp.exe",
+    "yt-dlp_x86.exe",
+    "yt-dlp_min.exe",
+    "youtube-dl.exe",
+    "ytdl.exe",
+    "yt-dlg.exe",
+    "tartube.exe",
+    "stacher.exe",
+    "stacher7.exe",
+    "parabolic.exe",
+    "open-video-downloader.exe",
+    "4kvideodownloader.exe",
+    "4kvideodownloaderplus.exe",
+    "clipgrab.exe",
+    "ytdownloader.exe",
+    "mediahuman-youtube-downloader.exe",
+    "cobalt-desktop.exe",
+];
+
+/// Developer, Android emulation, browser, and general-purpose media tools
+/// explicitly shielded from any heuristic or YouTube-client auto-termination.
+pub const SAFE_DEV_AND_MEDIA_EXES: &[&str] = &[
+    "studio64.exe",
+    "adb.exe",
+    "emulator.exe",
+    "qemu-system-x86_64.exe",
+    "java.exe",
+    "javaw.exe",
+    "gradle.exe",
+    "code.exe",
+    "devenv.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "git.exe",
+    "python.exe",
+    "pythonw.exe",
+    "node.exe",
+    "ffmpeg.exe",
+    "ffprobe.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "mpc-hc.exe",
+    "mpc-hc64.exe",
+    "wt.exe",
+    "windowsterminal.exe",
+    "discord.exe",
+    "spotify.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "floorp.exe",
+    "zen.exe",
+    "thorium.exe",
+    "chromium.exe",
+    "arc.exe",
+    "opera_gx.exe",
+    "mullvadbrowser.exe",
+    "palemoon.exe",
+    "duckduckgo.exe",
+];
+
+/// High-confidence heuristic substrings checked against executable names,
+/// PE `OriginalFilename` / `ProductName` / `InternalName`, and install dirs.
+pub const YOUTUBE_BYPASS_HEURISTIC_TOKENS: &[&str] = &[
+    "freetube",
+    "grayjay",
+    "vacuumtube",
+    "invidious",
+    "piped",
+    "newpipe",
+    "libretube",
+    "pipepipe",
+    "tubular",
+    "skytube",
+    "smarttube",
+    "clipious",
+    "revanced",
+    "morphe",
+    "vanced",
+    "minitube",
+    "smtube",
+    "plasmatube",
+    "materialious",
+    "poketube",
+    "skipcut",
+    "yt-dlp",
+    "youtube-dl",
+    "ytmdesktop",
+    "tartube",
+    "stacher",
+    "mytube",
+    "awesometube",
+    "tubecast",
+    "greentuber",
+    "clipgrab",
+    "4kvideodownloader",
+];
+
+/// Directory path markers indicating a dedicated YouTube-bypass install even
+/// when the binary was renamed.
+pub const YOUTUBE_BYPASS_DIR_MARKERS: &[&str] = &[
+    r"\freetube\",
+    r"\grayjay\",
+    r"\vacuumtube\",
+    r"\ytmdesktop\",
+    r"\stacher\",
+    r"\tartube\",
+    r"\smtube\",
+    r"\minitube\",
+    r"\4kvideodownloader\",
+    r"\materialious\",
+    r"\plasmatube\",
+];
+
+/// Ambiguous terms that trigger a non-destructive `ObserveAlert` log/UI
+/// warning instead of immediate process termination to prevent false positives.
+pub const AMBIGUOUS_OBSERVE_TOKENS: &[&str] = &["youtube", "tuber", "ytdl"];
 
 /// Critical Windows, browser, and Desktop Guardian executables that can never
 /// be added to `--test-block-process` or custom exact-match rules.
@@ -57,6 +198,20 @@ pub struct ProcessEnforcerSnapshot {
     pub status: String,
     pub terminations: u64,
     pub last_terminated: Option<String>,
+    pub heuristic_alerts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessDecision {
+    Allow,
+    Terminate {
+        reason: String,
+        image_path: Option<String>,
+    },
+    ObserveAlert {
+        reason: String,
+        image_path: Option<String>,
+    },
 }
 
 /// Validates a custom or `--test-block-process` executable basename.
@@ -115,8 +270,241 @@ pub fn is_tor_installer_exe(exe_name: &str) -> bool {
         && (lower.starts_with("torbrowser-install") || lower.starts_with("tor-browser-"))
 }
 
+fn is_windows_system_path(full_path: &str) -> bool {
+    let norm = full_path.replace('/', "\\").to_ascii_lowercase();
+    norm.starts_with(r"c:\windows\")
+        || norm.contains(r"\windows\system32\")
+        || norm.contains(r"\windows\syswow64\")
+        || norm.contains(r"\windows\winsxs\")
+}
+
+fn contains_any_token(haystack: &str, tokens: &[&'static str]) -> Option<&'static str> {
+    let lower = haystack.to_ascii_lowercase();
+    tokens.iter().copied().find(|tok| lower.contains(tok))
+}
+
+fn is_allowlisted_exe(lower_exe: &str, allowed_processes: &[String]) -> bool {
+    allowed_processes.iter().any(|a| {
+        let al = a
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(a)
+            .trim()
+            .to_ascii_lowercase();
+        !al.is_empty() && al == lower_exe
+    })
+}
+
+/// Evaluates full multi-layer process classification (Tor, renamed binaries,
+/// curated YouTube-bypass clients, directory markers, PE version heuristics,
+/// and non-destructive observation alerts).
+pub fn classify_process_decision<Q, E, M>(
+    pid: u32,
+    exe_name: &str,
+    self_pid: u32,
+    block_tor_rules: bool,
+    block_tor_installers: bool,
+    block_youtube_clients: bool,
+    extra_blocked: &[String],
+    allowed_processes: &[String],
+    test_block_exe: Option<&str>,
+    mut query_image_path: Q,
+    file_exists: E,
+    mut query_pe_meta: M,
+) -> ProcessDecision
+where
+    Q: FnMut(u32) -> Option<String>,
+    E: Fn(&Path) -> bool,
+    M: FnMut(&str) -> Option<PeVersionMetadata>,
+{
+    if pid == 0 || pid == self_pid {
+        return ProcessDecision::Allow;
+    }
+
+    let lower = exe_name.trim().to_ascii_lowercase();
+
+    // Console-only decoy test executable
+    if let Some(test_exe) = test_block_exe {
+        if lower == test_exe {
+            let path = query_image_path(pid);
+            return ProcessDecision::Terminate {
+                reason: "test-decoy-process".to_string(),
+                image_path: path,
+            };
+        }
+    }
+
+    // Built-in Tor runtime processes
+    if block_tor_rules && BUILTIN_TOR_EXES.iter().any(|&b| lower == b) {
+        let path = query_image_path(pid);
+        return ProcessDecision::Terminate {
+            reason: "tor-runtime".to_string(),
+            image_path: path,
+        };
+    }
+
+    // Path-qualified Tor Browser firefox.exe (never kill regular Mozilla Firefox)
+    if block_tor_rules && lower == "firefox.exe" {
+        let Some(path) = query_image_path(pid) else {
+            return ProcessDecision::Allow;
+        };
+        if is_tor_browser_firefox_path(&path, file_exists) {
+            return ProcessDecision::Terminate {
+                reason: "tor-browser-firefox".to_string(),
+                image_path: Some(path),
+            };
+        }
+        return ProcessDecision::Allow;
+    }
+
+    // Optional Tor Browser installer executables
+    if block_tor_installers && is_tor_installer_exe(&lower) {
+        let path = query_image_path(pid);
+        return ProcessDecision::Terminate {
+            reason: "tor-installer".to_string(),
+            image_path: path,
+        };
+    }
+
+    // Custom exact-match executables from HMAC-signed config (denylist checked)
+    if extra_blocked.iter().any(|e| {
+        let el = e.trim().to_ascii_lowercase();
+        el == lower && !CRITICAL_PROCESS_DENYLIST.contains(&el.as_str())
+    }) {
+        let path = query_image_path(pid);
+        return ProcessDecision::Terminate {
+            reason: "custom-blocked-process".to_string(),
+            image_path: path,
+        };
+    }
+
+    // Never terminate critical OS/browser/guardian EXEs or explicit dev/media safe EXEs.
+    if CRITICAL_PROCESS_DENYLIST.contains(&lower.as_str())
+        || SAFE_DEV_AND_MEDIA_EXES.contains(&lower.as_str())
+    {
+        return ProcessDecision::Allow;
+    }
+
+    // Explicit user allowlist override for custom tools
+    if is_allowlisted_exe(&lower, allowed_processes) {
+        return ProcessDecision::Allow;
+    }
+
+    if block_youtube_clients {
+        if BUILTIN_YOUTUBE_BYPASS_EXES.iter().any(|&b| lower == b) {
+            let path = query_image_path(pid);
+            return ProcessDecision::Terminate {
+                reason: "youtube-bypass-client".to_string(),
+                image_path: path,
+            };
+        }
+
+        if let Some(tok) = contains_any_token(&lower, YOUTUBE_BYPASS_HEURISTIC_TOKENS) {
+            let path = query_image_path(pid);
+            return ProcessDecision::Terminate {
+                reason: format!("youtube-client-heuristic:{tok}"),
+                image_path: path,
+            };
+        }
+    }
+
+    // Query full image path once for directory + PE metadata inspection (renamed binaries).
+    let image_path = query_image_path(pid);
+    if let Some(ref path) = image_path {
+        if is_windows_system_path(path) {
+            return ProcessDecision::Allow;
+        }
+
+        if block_youtube_clients {
+            let norm_path = path.replace('/', "\\").to_ascii_lowercase();
+            if YOUTUBE_BYPASS_DIR_MARKERS
+                .iter()
+                .any(|marker| norm_path.contains(marker))
+            {
+                return ProcessDecision::Terminate {
+                    reason: "youtube-client-path".to_string(),
+                    image_path,
+                };
+            }
+        }
+
+        if let Some(pe) = query_pe_meta(path) {
+            let orig = pe
+                .original_filename
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let prod = pe
+                .product_name
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let internal = pe
+                .internal_name
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+
+            if block_tor_rules
+                && (BUILTIN_TOR_EXES.iter().any(|&b| orig == b)
+                    || prod.contains("tor browser")
+                    || prod.contains("torproject"))
+            {
+                return ProcessDecision::Terminate {
+                    reason: "renamed-tor-runtime".to_string(),
+                    image_path,
+                };
+            }
+
+            if block_youtube_clients {
+                if BUILTIN_YOUTUBE_BYPASS_EXES.iter().any(|&b| orig == b) {
+                    return ProcessDecision::Terminate {
+                        reason: "renamed-youtube-client".to_string(),
+                        image_path,
+                    };
+                }
+
+                for field in [&orig, &prod, &internal] {
+                    if let Some(tok) = contains_any_token(field, YOUTUBE_BYPASS_HEURISTIC_TOKENS) {
+                        return ProcessDecision::Terminate {
+                            reason: format!("youtube-client-pe-heuristic:{tok}"),
+                            image_path,
+                        };
+                    }
+                }
+
+                if let Some(tok) = contains_any_token(&lower, AMBIGUOUS_OBSERVE_TOKENS)
+                    .or_else(|| contains_any_token(&prod, AMBIGUOUS_OBSERVE_TOKENS))
+                {
+                    return ProcessDecision::ObserveAlert {
+                        reason: format!("ambiguous-youtube-heuristic:{tok}"),
+                        image_path,
+                    };
+                }
+            }
+
+            return ProcessDecision::Allow;
+        }
+    }
+
+    if block_youtube_clients {
+        if let Some(tok) = contains_any_token(&lower, AMBIGUOUS_OBSERVE_TOKENS) {
+            return ProcessDecision::ObserveAlert {
+                reason: format!("ambiguous-youtube-heuristic:{tok}"),
+                image_path,
+            };
+        }
+    }
+
+    ProcessDecision::Allow
+}
+
 /// Determines whether a process should be terminated under the active rules.
 /// Returns `Some((reason, optional_image_path))` when matched.
+#[cfg(test)]
 pub fn classify_blocked_process<Q, E>(
     pid: u32,
     exe_name: &str,
@@ -129,64 +517,55 @@ pub fn classify_blocked_process<Q, E>(
     file_exists: E,
 ) -> Option<(String, Option<String>)>
 where
-    Q: FnOnce(u32) -> Option<String>,
+    Q: FnMut(u32) -> Option<String>,
     E: Fn(&Path) -> bool,
 {
-    if pid == 0 || pid == self_pid {
-        return None;
+    match classify_process_decision(
+        pid,
+        exe_name,
+        self_pid,
+        block_tor_rules,
+        block_tor_installers,
+        false,
+        extra_blocked,
+        &[],
+        test_block_exe,
+        query_image_path,
+        file_exists,
+        |_| None,
+    ) {
+        ProcessDecision::Terminate { reason, image_path } => Some((reason, image_path)),
+        ProcessDecision::Allow | ProcessDecision::ObserveAlert { .. } => None,
     }
-
-    let lower = exe_name.trim().to_ascii_lowercase();
-
-    // Console-only decoy test executable
-    if let Some(test_exe) = test_block_exe {
-        if lower == test_exe {
-            let path = query_image_path(pid);
-            return Some(("test-decoy-process".to_string(), path));
-        }
-    }
-
-    // Built-in Tor runtime processes
-    if block_tor_rules && BUILTIN_TOR_EXES.iter().any(|&b| lower == b) {
-        let path = query_image_path(pid);
-        return Some(("tor-runtime".to_string(), path));
-    }
-
-    // Path-qualified Tor Browser firefox.exe (never kill regular Mozilla Firefox)
-    if block_tor_rules && lower == "firefox.exe" {
-        let path = query_image_path(pid)?;
-        if is_tor_browser_firefox_path(&path, file_exists) {
-            return Some(("tor-browser-firefox".to_string(), Some(path)));
-        }
-        return None;
-    }
-
-    // Optional Tor Browser installer executables
-    if block_tor_installers && is_tor_installer_exe(&lower) {
-        let path = query_image_path(pid);
-        return Some(("tor-installer".to_string(), path));
-    }
-
-    // Custom exact-match executables from HMAC-signed config (denylist checked)
-    if extra_blocked.iter().any(|e| {
-        let el = e.trim().to_ascii_lowercase();
-        el == lower && !CRITICAL_PROCESS_DENYLIST.contains(&el.as_str())
-    }) {
-        let path = query_image_path(pid);
-        return Some(("custom-blocked-process".to_string(), path));
-    }
-
-    None
 }
 
 pub trait ProcessBackend: Send + Sync {
     fn enumerate(&self) -> io::Result<Vec<ProcessEntry>>;
     fn query_image_path(&self, pid: u32) -> Option<String>;
     fn file_exists(&self, path: &Path) -> bool;
+    fn query_pe_metadata(&self, _path: &str) -> Option<PeVersionMetadata> {
+        None
+    }
     fn terminate(&self, pid: u32) -> io::Result<()>;
 }
 
-pub struct WinProcessBackend;
+pub struct WinProcessBackend {
+    pe_cache: Mutex<PeMetaCache>,
+}
+
+impl Default for WinProcessBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WinProcessBackend {
+    pub fn new() -> Self {
+        Self {
+            pe_cache: Mutex::new(PeMetaCache::default()),
+        }
+    }
+}
 
 impl ProcessBackend for WinProcessBackend {
     fn enumerate(&self) -> io::Result<Vec<ProcessEntry>> {
@@ -199,6 +578,10 @@ impl ProcessBackend for WinProcessBackend {
 
     fn file_exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn query_pe_metadata(&self, path: &str) -> Option<PeVersionMetadata> {
+        self.pe_cache.lock().ok()?.get_or_query(path)
     }
 
     fn terminate(&self, pid: u32) -> io::Result<()> {
@@ -214,6 +597,8 @@ pub struct ProcessEnforcer {
     terminations: u64,
     last_terminated: Option<String>,
     last_status: String,
+    heuristic_alerts: Vec<String>,
+    win_backend: Arc<WinProcessBackend>,
 }
 
 impl ProcessEnforcer {
@@ -223,7 +608,9 @@ impl ProcessEnforcer {
         test_block_exe: Option<String>,
     ) -> Self {
         let last_status = match (live_tor_rules, test_block_exe.as_deref()) {
-            (true, _) => "active (tor.exe, lyrebird.exe, Tor Browser firefox.exe)".to_string(),
+            (true, _) => {
+                "active (Tor + YouTube-bypass clients & PE/path heuristics)".to_string()
+            }
             (false, Some(decoy)) => format!("dry-run (live decoy test: {decoy})"),
             (false, None) => "dry-run (monitoring only, no terminations)".to_string(),
         };
@@ -235,6 +622,8 @@ impl ProcessEnforcer {
             terminations: 0,
             last_terminated: None,
             last_status,
+            heuristic_alerts: Vec::new(),
+            win_backend: Arc::new(WinProcessBackend::new()),
         }
     }
 
@@ -243,102 +632,174 @@ impl ProcessEnforcer {
             status: self.last_status.clone(),
             terminations: self.terminations,
             last_terminated: self.last_terminated.clone(),
+            heuristic_alerts: self.heuristic_alerts.clone(),
         }
     }
 
     pub fn poll(
         &mut self,
         paused: bool,
+        youtube_guard_enabled: bool,
         extra_blocked: &[String],
+        allowed_processes: &[String],
     ) -> io::Result<Vec<TerminatedProcessEvent>> {
-        let backend = WinProcessBackend;
-        self.poll_with(&backend, paused, extra_blocked)
+        let mut events = Vec::new();
+        if paused {
+            self.last_status = "paused (enforcement suspended)".to_string();
+            return Ok(events);
+        }
+
+        let backend = Arc::clone(&self.win_backend);
+        let procs = backend.enumerate()?;
+        self.evaluate_procs(
+            &*backend,
+            &procs,
+            youtube_guard_enabled,
+            extra_blocked,
+            allowed_processes,
+            &mut events,
+        );
+        Ok(events)
     }
 
+    #[cfg(test)]
     pub fn poll_with(
         &mut self,
         backend: &dyn ProcessBackend,
         paused: bool,
+        youtube_guard_enabled: bool,
         extra_blocked: &[String],
+        allowed_processes: &[String],
     ) -> io::Result<Vec<TerminatedProcessEvent>> {
+        let mut events = Vec::new();
         if paused {
             self.last_status = "paused (enforcement suspended)".to_string();
-            return Ok(Vec::new());
+            return Ok(events);
         }
 
         let procs = backend.enumerate()?;
-        let mut events = Vec::new();
+        self.evaluate_procs(
+            backend,
+            &procs,
+            youtube_guard_enabled,
+            extra_blocked,
+            allowed_processes,
+            &mut events,
+        );
+        Ok(events)
+    }
+
+    fn evaluate_procs(
+        &mut self,
+        backend: &dyn ProcessBackend,
+        procs: &[ProcessEntry],
+        youtube_guard_enabled: bool,
+        extra_blocked: &[String],
+        allowed_processes: &[String],
+        events: &mut Vec<TerminatedProcessEvent>,
+    ) {
+        const MAX_HEURISTIC_ALERTS: usize = 10;
 
         for proc_entry in procs {
-            let Some((reason, image_path)) = classify_blocked_process(
+            let decision = classify_process_decision(
                 proc_entry.pid,
                 &proc_entry.exe_name,
                 self.self_pid,
                 true,
                 self.block_tor_installers,
+                youtube_guard_enabled,
                 extra_blocked,
+                allowed_processes,
                 self.test_block_exe.as_deref(),
                 |pid| backend.query_image_path(pid),
                 |p| backend.file_exists(p),
-            ) else {
-                continue;
-            };
+                |path| backend.query_pe_metadata(path),
+            );
 
-            let should_kill = self.live_tor_rules || reason == "test-decoy-process";
-            if should_kill {
-                match backend.terminate(proc_entry.pid) {
-                    Ok(()) => {
-                        self.terminations += 1;
-                        let summary = format!(
-                            "{} (pid={}, reason={reason})",
-                            proc_entry.exe_name, proc_entry.pid
-                        );
-                        self.last_terminated = Some(summary);
+            match decision {
+                ProcessDecision::Allow => continue,
+                ProcessDecision::ObserveAlert { reason, image_path } => {
+                    let summary = if let Some(ref path) = image_path {
+                        format!("{} ({reason}, path=\"{path}\")", proc_entry.exe_name)
+                    } else {
+                        format!("{} ({reason})", proc_entry.exe_name)
+                    };
+                    if !self.heuristic_alerts.contains(&summary) {
+                        if self.heuristic_alerts.len() >= MAX_HEURISTIC_ALERTS {
+                            self.heuristic_alerts.remove(0);
+                        }
+                        self.heuristic_alerts.push(summary);
                         events.push(TerminatedProcessEvent {
                             pid: proc_entry.pid,
-                            exe_name: proc_entry.exe_name,
+                            exe_name: proc_entry.exe_name.clone(),
                             reason,
                             image_path,
-                            dry_run: false,
+                            dry_run: true,
                             error: None,
                         });
                     }
-                    Err(e) => {
+                }
+                ProcessDecision::Terminate { reason, image_path } => {
+                    let should_kill = self.live_tor_rules || reason == "test-decoy-process";
+                    if should_kill {
+                        match backend.terminate(proc_entry.pid) {
+                            Ok(()) => {
+                                self.terminations += 1;
+                                let summary = format!(
+                                    "{} (pid={}, reason={reason})",
+                                    proc_entry.exe_name, proc_entry.pid
+                                );
+                                self.last_terminated = Some(summary);
+                                events.push(TerminatedProcessEvent {
+                                    pid: proc_entry.pid,
+                                    exe_name: proc_entry.exe_name.clone(),
+                                    reason,
+                                    image_path,
+                                    dry_run: false,
+                                    error: None,
+                                });
+                            }
+                            Err(e) => {
+                                events.push(TerminatedProcessEvent {
+                                    pid: proc_entry.pid,
+                                    exe_name: proc_entry.exe_name.clone(),
+                                    reason,
+                                    image_path,
+                                    dry_run: false,
+                                    error: Some(e.to_string()),
+                                });
+                            }
+                        }
+                    } else {
                         events.push(TerminatedProcessEvent {
                             pid: proc_entry.pid,
-                            exe_name: proc_entry.exe_name,
+                            exe_name: proc_entry.exe_name.clone(),
                             reason,
                             image_path,
-                            dry_run: false,
-                            error: Some(e.to_string()),
+                            dry_run: true,
+                            error: None,
                         });
                     }
                 }
-            } else {
-                events.push(TerminatedProcessEvent {
-                    pid: proc_entry.pid,
-                    exe_name: proc_entry.exe_name,
-                    reason,
-                    image_path,
-                    dry_run: true,
-                    error: None,
-                });
             }
         }
 
         self.last_status = match (self.live_tor_rules, self.test_block_exe.as_deref()) {
             (true, _) => {
-                if self.terminations > 0 {
-                    format!("active ({} terminated)", self.terminations)
+                let yt_note = if youtube_guard_enabled {
+                    "Tor + YouTube-bypass clients"
                 } else {
-                    "active (watching Tor/bypass processes)".to_string()
+                    "Tor processes (YT Guard off)"
+                };
+                if self.terminations > 0 {
+                    format!("active ({yt_note}; {} terminated)", self.terminations)
+                } else {
+                    format!("active (watching {yt_note})")
                 }
             }
             (false, Some(decoy)) => format!("dry-run (live decoy test: {decoy})"),
             (false, None) => "dry-run (monitoring only, no terminations)".to_string(),
         };
-
-        Ok(events)
     }
 }
 
@@ -464,6 +925,7 @@ mod tests {
         procs: Vec<ProcessEntry>,
         paths: HashMap<u32, String>,
         existing_files: Vec<String>,
+        pe_meta: HashMap<String, PeVersionMetadata>,
         killed: Mutex<Vec<u32>>,
     }
 
@@ -481,6 +943,10 @@ mod tests {
             self.existing_files
                 .iter()
                 .any(|f| f.to_ascii_lowercase() == p)
+        }
+
+        fn query_pe_metadata(&self, path: &str) -> Option<PeVersionMetadata> {
+            self.pe_meta.get(path).cloned()
         }
 
         fn terminate(&self, pid: u32) -> io::Result<()> {
@@ -590,26 +1056,113 @@ mod tests {
             ],
             paths,
             existing_files: Vec::new(),
+            pe_meta: HashMap::new(),
             killed: Mutex::new(Vec::new()),
         };
 
         // Paused -> nothing terminated
         let mut live = ProcessEnforcer::new(true, false, None);
-        let ev_paused = live.poll_with(&backend, true, &[]).unwrap();
+        let ev_paused = live.poll_with(&backend, true, true, &[], &[]).unwrap();
         assert!(ev_paused.is_empty());
         assert!(backend.killed.lock().unwrap().is_empty());
 
         // Dry-run -> reports matches without terminating
         let mut dry = ProcessEnforcer::new(false, false, None);
-        let ev_dry = dry.poll_with(&backend, false, &[]).unwrap();
+        let ev_dry = dry.poll_with(&backend, false, true, &[], &[]).unwrap();
         assert_eq!(ev_dry.len(), 2);
         assert!(ev_dry.iter().all(|e| e.dry_run));
         assert!(backend.killed.lock().unwrap().is_empty());
 
         // Active live -> kills Tor Browser firefox (201) + tor.exe (202), spares regular firefox (200)
-        let ev_live = live.poll_with(&backend, false, &[]).unwrap();
+        let ev_live = live.poll_with(&backend, false, true, &[], &[]).unwrap();
         assert_eq!(ev_live.len(), 2);
         assert_eq!(*backend.killed.lock().unwrap(), vec![201, 202]);
         assert_eq!(live.snapshot().terminations, 2);
+    }
+
+    #[test]
+    fn youtube_clients_renamed_binaries_and_safe_dev_allowlists() {
+        let mut paths = HashMap::new();
+        let mut pe_meta = HashMap::new();
+
+        // Curated client
+        paths.insert(300, r"C:\Program Files\FreeTube\FreeTube.exe".to_string());
+        // Renamed binary caught via PE OriginalFilename
+        let renamed_path = r"D:\temp\my_notes.exe".to_string();
+        paths.insert(301, renamed_path.clone());
+        pe_meta.insert(
+            renamed_path,
+            PeVersionMetadata {
+                original_filename: Some("FreeTube.exe".to_string()),
+                product_name: Some("FreeTube".to_string()),
+                ..Default::default()
+            },
+        );
+        // Renamed binary caught via PE ProductName
+        let renamed_grayjay = r"D:\temp\study_tool.exe".to_string();
+        paths.insert(302, renamed_grayjay.clone());
+        pe_meta.insert(
+            renamed_grayjay,
+            PeVersionMetadata {
+                product_name: Some("Grayjay Desktop".to_string()),
+                ..Default::default()
+            },
+        );
+        // Caught via directory marker
+        paths.insert(303, r"C:\Users\max\AppData\Local\FreeTube\app.exe".to_string());
+        // Shielded developer / Android / media processes (NEVER killed even if renamed folder has youtube)
+        let studio_path = r"C:\Program Files\Android\Android Studio\bin\studio64.exe".to_string();
+        paths.insert(304, studio_path.clone());
+        pe_meta.insert(
+            studio_path,
+            PeVersionMetadata {
+                product_name: Some("Android Studio YouTube Sample".to_string()),
+                ..Default::default()
+            },
+        );
+        paths.insert(305, r"C:\Users\max\Android\platform-tools\adb.exe".to_string());
+        paths.insert(306, r"C:\Program Files\VideoLAN\VLC\vlc.exe".to_string());
+        paths.insert(307, r"C:\Program Files\Mozilla Firefox\firefox.exe".to_string());
+        // Ambiguous token -> ObserveAlert only (NOT terminated)
+        paths.insert(308, r"D:\tools\custom_youtube_uploader.exe".to_string());
+        // Custom CLI tool
+        paths.insert(309, r"D:\tools\yt-dlp.exe".to_string());
+
+        let backend = MockBackend {
+            procs: vec![
+                ProcessEntry { pid: 300, exe_name: "FreeTube.exe".to_string() },
+                ProcessEntry { pid: 301, exe_name: "my_notes.exe".to_string() },
+                ProcessEntry { pid: 302, exe_name: "study_tool.exe".to_string() },
+                ProcessEntry { pid: 303, exe_name: "app.exe".to_string() },
+                ProcessEntry { pid: 304, exe_name: "studio64.exe".to_string() },
+                ProcessEntry { pid: 305, exe_name: "adb.exe".to_string() },
+                ProcessEntry { pid: 306, exe_name: "vlc.exe".to_string() },
+                ProcessEntry { pid: 307, exe_name: "firefox.exe".to_string() },
+                ProcessEntry { pid: 308, exe_name: "custom_youtube_uploader.exe".to_string() },
+                ProcessEntry { pid: 309, exe_name: "yt-dlp.exe".to_string() },
+            ],
+            paths,
+            existing_files: Vec::new(),
+            pe_meta,
+            killed: Mutex::new(Vec::new()),
+        };
+
+        // When youtube_guard_enabled is false, FreeTube/renamed clients/yt-dlp are spared
+        let mut guard_off = ProcessEnforcer::new(true, false, None);
+        let ev_off = guard_off.poll_with(&backend, false, false, &[], &[]).unwrap();
+        assert!(ev_off.is_empty());
+        assert!(backend.killed.lock().unwrap().is_empty());
+
+        // When youtube_guard_enabled is true and yt-dlp.exe is allowlisted:
+        let mut guard_on = ProcessEnforcer::new(true, false, None);
+        let allowed = vec!["yt-dlp.exe".to_string()];
+        let events = guard_on
+            .poll_with(&backend, false, true, &[], &allowed)
+            .unwrap();
+        assert_eq!(*backend.killed.lock().unwrap(), vec![300, 301, 302, 303]);
+        assert!(events
+            .iter()
+            .any(|e| e.pid == 308 && e.dry_run && e.reason.starts_with("ambiguous-youtube-heuristic")));
+        assert!(!guard_on.snapshot().heuristic_alerts.is_empty());
     }
 }

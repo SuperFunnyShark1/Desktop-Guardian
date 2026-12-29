@@ -12,7 +12,6 @@ use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 use shared::quote_challenge::{ChallengeSessionView, StepSubmission};
-use shared::url_path::STEAM_URL_PATH_PRESET;
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeEvalRecord};
 
 #[derive(Debug, Clone)]
@@ -56,7 +55,6 @@ pub enum WorkerCmd {
     AddUrlPath {
         url_path: String,
     },
-    AddSteamUrlPreset,
     CheckYoutubeVideo {
         raw: String,
     },
@@ -522,40 +520,6 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                 ))],
                 Err((msg, _)) => vec![WorkerEvent::YoutubeCheckErr(msg)],
             }
-        }
-        WorkerCmd::AddSteamUrlPreset => {
-            let mut count = 0usize;
-            for entry in STEAM_URL_PATH_PRESET {
-                match call_pipe(
-                    pipe,
-                    Request::AddUrlPath {
-                        url_path: (*entry).to_string(),
-                    },
-                ) {
-                    Ok(Response::UrlPathAdded { .. }) => count += 1,
-                    Ok(Response::Error { code, message }) => {
-                        return vec![
-                            WorkerEvent::UrlPathErr(format!("[{code}] {message}")),
-                            fetch_status_event(pipe),
-                        ];
-                    }
-                    Ok(other) => {
-                        return vec![
-                            WorkerEvent::UrlPathErr(format!("Unexpected response: {other:?}")),
-                            fetch_status_event(pipe),
-                        ];
-                    }
-                    Err((msg, _)) => {
-                        return vec![WorkerEvent::UrlPathErr(msg), fetch_status_event(pipe)];
-                    }
-                }
-            }
-            vec![
-                WorkerEvent::UrlPathAdded {
-                    message: format!("Applied Steam preset ({count} URL path(s))."),
-                },
-                fetch_status_event(pipe),
-            ]
         }
         WorkerCmd::AddDomains { raw, existing } => {
             let (to_add, already_blocked, rejected) = classify_domain_entries(&raw, &existing);

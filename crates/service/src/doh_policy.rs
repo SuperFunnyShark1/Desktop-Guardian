@@ -259,16 +259,34 @@ pub const DOH_POLICIES: &[DohPolicySpec] = &[
         expected: PolicyValue::String("off"),
     },
     DohPolicySpec {
+        browser: "Chrome",
+        subkey: r"SOFTWARE\Policies\Google\Chrome",
+        value_name: "BuiltInDnsClientEnabled",
+        expected: PolicyValue::Dword(0),
+    },
+    DohPolicySpec {
         browser: "Edge",
         subkey: r"SOFTWARE\Policies\Microsoft\Edge",
         value_name: "DnsOverHttpsMode",
         expected: PolicyValue::String("off"),
     },
     DohPolicySpec {
+        browser: "Edge",
+        subkey: r"SOFTWARE\Policies\Microsoft\Edge",
+        value_name: "BuiltInDnsClientEnabled",
+        expected: PolicyValue::Dword(0),
+    },
+    DohPolicySpec {
         browser: "Brave",
         subkey: r"SOFTWARE\Policies\BraveSoftware\Brave",
         value_name: "DnsOverHttpsMode",
         expected: PolicyValue::String("off"),
+    },
+    DohPolicySpec {
+        browser: "Brave",
+        subkey: r"SOFTWARE\Policies\BraveSoftware\Brave",
+        value_name: "BuiltInDnsClientEnabled",
+        expected: PolicyValue::Dword(0),
     },
     DohPolicySpec {
         browser: "Brave",
@@ -281,6 +299,12 @@ pub const DOH_POLICIES: &[DohPolicySpec] = &[
         subkey: r"SOFTWARE\Policies\Vivaldi",
         value_name: "DnsOverHttpsMode",
         expected: PolicyValue::String("off"),
+    },
+    DohPolicySpec {
+        browser: "Vivaldi",
+        subkey: r"SOFTWARE\Policies\Vivaldi",
+        value_name: "BuiltInDnsClientEnabled",
+        expected: PolicyValue::Dword(0),
     },
     DohPolicySpec {
         browser: "Firefox",
@@ -509,12 +533,19 @@ impl DohPolicyManager {
         paused: bool,
         manifest_path: &Path,
     ) -> (usize, usize, Vec<String>) {
+        let visible_count = blocked_paths
+            .iter()
+            .filter(|p| !shared::url_path::is_hidden_default_url_path(p))
+            .count();
         match &self.mode {
             DohMode::DryRun => {
-                self.last_url_policy_status = format!(
-                    "dry-run ({} URL-path rule(s), not written; verify Vivaldi at vivaldi://policy)",
-                    blocked_paths.len()
-                );
+                self.last_url_policy_status = if visible_count == 0 {
+                    "dry-run (not written)".to_string()
+                } else {
+                    format!(
+                        "dry-run ({visible_count} custom URL-path rule(s), not written; verify Vivaldi at vivaldi://policy)"
+                    )
+                };
                 (0, 0, Vec::new())
             }
             DohMode::Live { hive, key_prefix } => {
@@ -542,15 +573,21 @@ impl DohPolicyManager {
                         removed
                     );
                 } else if updated > 0 || removed > 0 {
-                    self.last_url_policy_status = format!(
-                        "updated ({} rule(s), +{updated}/-{removed}; verify Vivaldi at vivaldi://policy)",
-                        blocked_paths.len()
-                    );
+                    self.last_url_policy_status = if visible_count == 0 {
+                        "updated (active)".to_string()
+                    } else {
+                        format!(
+                            "updated ({visible_count} custom rule(s); verify Vivaldi at vivaldi://policy)"
+                        )
+                    };
                 } else {
-                    self.last_url_policy_status = format!(
-                        "in-sync ({} rule(s); verify Vivaldi at vivaldi://policy)",
-                        blocked_paths.len()
-                    );
+                    self.last_url_policy_status = if visible_count == 0 {
+                        "in-sync".to_string()
+                    } else {
+                        format!(
+                            "in-sync ({visible_count} custom rule(s); verify Vivaldi at vivaldi://policy)"
+                        )
+                    };
                 }
                 (updated, removed, errors)
             }
@@ -1141,7 +1178,7 @@ mod tests {
         let mut mgr = DohPolicyManager::dry_run();
         let report = mgr.check_and_enforce(false);
         assert!(report.dry_run);
-        assert_eq!(report.checked, 7);
+        assert_eq!(report.checked, 11);
         assert!(report.updated.is_empty());
         assert!(report.errors.is_empty());
     }
@@ -1217,10 +1254,11 @@ mod tests {
             data: HashMap::new(),
         };
 
-        // First enforce writes all 7 values across Chrome, Edge, Brave (+TorDisabled), Vivaldi, Firefox
+        // First enforce writes all 11 values across Chrome, Edge, Brave (+TorDisabled), Vivaldi, Firefox
+        // (including Chromium BuiltInDnsClientEnabled=0 so browsers use OS hosts/DNS)
         let r1 = enforce_with_backend(&mut backend, RegistryHive::LocalMachine, "");
         assert!(r1.errors.is_empty());
-        assert_eq!(r1.updated.len(), 7);
+        assert_eq!(r1.updated.len(), 11);
         assert_eq!(r1.unchanged, 0);
 
         // Verify exact verified HKLM policy paths and values
@@ -1229,12 +1267,24 @@ mod tests {
             Some(&ReadValue::String("off".into()))
         );
         assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Google\Chrome".into(), "BuiltInDnsClientEnabled".into())),
+            Some(&ReadValue::Dword(0))
+        );
+        assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\Microsoft\Edge".into(), "DnsOverHttpsMode".into())),
             Some(&ReadValue::String("off".into()))
         );
         assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Microsoft\Edge".into(), "BuiltInDnsClientEnabled".into())),
+            Some(&ReadValue::Dword(0))
+        );
+        assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\BraveSoftware\Brave".into(), "DnsOverHttpsMode".into())),
             Some(&ReadValue::String("off".into()))
+        );
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\BraveSoftware\Brave".into(), "BuiltInDnsClientEnabled".into())),
+            Some(&ReadValue::Dword(0))
         );
         assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\BraveSoftware\Brave".into(), "TorDisabled".into())),
@@ -1243,6 +1293,10 @@ mod tests {
         assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "DnsOverHttpsMode".into())),
             Some(&ReadValue::String("off".into()))
+        );
+        assert_eq!(
+            backend.data.get(&(r"SOFTWARE\Policies\Vivaldi".into(), "BuiltInDnsClientEnabled".into())),
+            Some(&ReadValue::Dword(0))
         );
         assert_eq!(
             backend.data.get(&(r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS".into(), "Enabled".into())),
@@ -1255,7 +1309,7 @@ mod tests {
 
         // Second pass is idempotent
         let r2 = enforce_with_backend(&mut backend, RegistryHive::LocalMachine, "");
-        assert_eq!(r2.unchanged, 7);
+        assert_eq!(r2.unchanged, 11);
         assert!(r2.updated.is_empty());
 
         // Tamper Chrome, Brave TorDisabled & Firefox Locked -> detected and restored
@@ -1276,7 +1330,7 @@ mod tests {
         assert!(r3.updated.contains(&"Chrome:DnsOverHttpsMode".to_string()));
         assert!(r3.updated.contains(&"Brave:TorDisabled".to_string()));
         assert!(r3.updated.contains(&"Firefox:Locked".to_string()));
-        assert_eq!(r3.unchanged, 4);
+        assert_eq!(r3.unchanged, 8);
     }
 
     #[test]
@@ -1488,14 +1542,14 @@ mod tests {
         // Initial apply writes all 7 values (Chrome, Edge, Brave+TorDisabled, Vivaldi, Firefox Enabled+Locked)
         let r1 = mgr.check_and_enforce(false);
         assert!(r1.errors.is_empty(), "unexpected errors: {:?}", r1.errors);
-        assert_eq!(r1.updated.len(), 7);
+        assert_eq!(r1.updated.len(), 11);
         assert_eq!(r1.unchanged, 0);
 
         // Second apply is idempotent
         let r2 = mgr.check_and_enforce(false);
         assert!(r2.errors.is_empty());
         assert!(r2.updated.is_empty());
-        assert_eq!(r2.unchanged, 7);
+        assert_eq!(r2.unchanged, 11);
 
         // Tamper Chrome DnsOverHttpsMode and Firefox Locked
         let chrome_path = DohPolicyManager::full_subkey(&prefix, r"SOFTWARE\Policies\Google\Chrome");
@@ -1527,12 +1581,21 @@ mod tests {
         assert_eq!(r3.updated.len(), 2);
         assert!(r3.updated.contains(&"Chrome:DnsOverHttpsMode".to_string()));
         assert!(r3.updated.contains(&"Firefox:Locked".to_string()));
-        assert_eq!(r3.unchanged, 5);
+        assert_eq!(r3.unchanged, 9);
 
         // Confirm final registry values directly
         assert_eq!(
             reg::read_value(RegistryHive::CurrentUser, &chrome_path, "DnsOverHttpsMode").unwrap(),
             Some(ReadValue::String("off".to_string()))
+        );
+        assert_eq!(
+            reg::read_value(
+                RegistryHive::CurrentUser,
+                &chrome_path,
+                "BuiltInDnsClientEnabled"
+            )
+            .unwrap(),
+            Some(ReadValue::Dword(0))
         );
         assert_eq!(
             reg::read_value(RegistryHive::CurrentUser, &ff_path, "Enabled").unwrap(),
@@ -1543,7 +1606,7 @@ mod tests {
             Some(ReadValue::Dword(1))
         );
 
-        // Clean removal helper removes all 7 values
-        assert_eq!(mgr.remove_policies().unwrap(), 7);
+        // Clean removal helper removes all 11 values
+        assert_eq!(mgr.remove_policies().unwrap(), 11);
     }
 }

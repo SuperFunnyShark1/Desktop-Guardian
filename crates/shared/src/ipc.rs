@@ -118,6 +118,8 @@ pub struct ServiceStatus {
     #[serde(default)]
     pub dns_filtering_status: String,
     #[serde(default)]
+    pub dns_warnings: Vec<String>,
+    #[serde(default)]
     pub steam_running: bool,
     #[serde(default)]
     pub steam_pids: Vec<u32>,
@@ -139,6 +141,10 @@ pub struct ServiceStatus {
     pub process_interval_secs: u64,
     #[serde(default)]
     pub last_terminated_process: Option<String>,
+    #[serde(default)]
+    pub heuristic_process_alerts: Vec<String>,
+    #[serde(default)]
+    pub tray_sentinel_status: String,
     #[serde(default)]
     pub last_integrity_check: Option<u64>,
     #[serde(default)]

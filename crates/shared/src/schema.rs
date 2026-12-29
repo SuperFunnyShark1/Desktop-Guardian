@@ -25,6 +25,8 @@ pub struct BlocklistConfig {
     #[serde(default)]
     pub blocked_processes: Vec<String>,
     #[serde(default)]
+    pub allowed_processes: Vec<String>,
+    #[serde(default)]
     pub blocked_url_paths: Vec<String>,
     #[serde(default = "default_true")]
     pub youtube_guard_enabled: bool,
@@ -39,6 +41,7 @@ impl Default for BlocklistConfig {
             blocked_domains: Vec::new(),
             blocked_keywords: Vec::new(),
             blocked_processes: Vec::new(),
+            allowed_processes: Vec::new(),
             blocked_url_paths: crate::url_path::STEAM_URL_PATH_PRESET
                 .iter()
                 .map(|s| (*s).to_string())

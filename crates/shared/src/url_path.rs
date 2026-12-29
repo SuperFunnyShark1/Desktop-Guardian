@@ -11,6 +11,13 @@ pub const STEAM_URL_PATH_PRESET: &[&str] = &[
     "store.steampowered.com/category/hentai",
 ];
 
+/// Returns `true` if `canonical_path` is one of the built-in hidden default
+/// URL-path blocks (`STEAM_URL_PATH_PRESET`).
+pub fn is_hidden_default_url_path(canonical_path: &str) -> bool {
+    let norm = canonical_path.trim().to_ascii_lowercase();
+    STEAM_URL_PATH_PRESET.iter().any(|p| *p == norm)
+}
+
 /// Normalizes a `host/path` (or full `http(s)://host/path?query#frag`) entry
 /// into canonical lowercase `<host>/<path>`.
 ///
@@ -47,7 +54,7 @@ pub fn normalize_url_path(raw: &str) -> Result<String, String> {
 
     let Some(slash_pos) = no_query.find('/') else {
         return Err(
-            "URL path must include a non-empty path after the host (e.g. store.steampowered.com/adultonly)"
+            "URL path must include a non-empty path after the host (e.g. example.com/section)"
                 .to_string(),
         );
     };
@@ -204,5 +211,15 @@ mod tests {
             "https://store.steampowered.com/app/570/Dota_2/",
             cat_rule
         ));
+    }
+
+    #[test]
+    fn hidden_default_url_path_matches_preset_case_insensitively() {
+        for entry in STEAM_URL_PATH_PRESET {
+            assert!(is_hidden_default_url_path(entry));
+            assert!(is_hidden_default_url_path(&entry.to_ascii_uppercase()));
+        }
+        assert!(!is_hidden_default_url_path("example.com/section"));
+        assert!(!is_hidden_default_url_path("store.steampowered.com/app/570"));
     }
 }

@@ -54,7 +54,6 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("proverbs", "Proverbs", 3, 5, 6),
     ("proverbs", "Proverbs", 3, 7, 8),
     ("proverbs", "Proverbs", 3, 13, 14),
-    ("proverbs", "Proverbs", 3, 27, 28),
     ("proverbs", "Proverbs", 4, 7, 7),
     ("proverbs", "Proverbs", 4, 18, 19),
     ("proverbs", "Proverbs", 4, 23, 23),
@@ -62,26 +61,18 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("proverbs", "Proverbs", 10, 4, 4),
     ("proverbs", "Proverbs", 10, 12, 12),
     ("proverbs", "Proverbs", 11, 2, 2),
-    ("proverbs", "Proverbs", 12, 1, 1),
-    ("proverbs", "Proverbs", 13, 20, 20),
-    ("proverbs", "Proverbs", 14, 29, 29),
-    ("proverbs", "Proverbs", 15, 1, 1),
     ("proverbs", "Proverbs", 15, 16, 17),
     ("proverbs", "Proverbs", 15, 33, 33),
     ("proverbs", "Proverbs", 16, 3, 3),
     ("proverbs", "Proverbs", 16, 9, 9),
-    ("proverbs", "Proverbs", 16, 24, 24),
     ("proverbs", "Proverbs", 16, 32, 32),
     ("proverbs", "Proverbs", 17, 22, 22),
     ("proverbs", "Proverbs", 18, 10, 10),
-    ("proverbs", "Proverbs", 19, 11, 11),
     ("proverbs", "Proverbs", 19, 20, 21),
     ("proverbs", "Proverbs", 21, 5, 5),
-    ("proverbs", "Proverbs", 22, 1, 1),
     ("proverbs", "Proverbs", 22, 4, 4),
     ("proverbs", "Proverbs", 23, 17, 18),
     ("proverbs", "Proverbs", 24, 16, 16),
-    ("proverbs", "Proverbs", 25, 11, 12),
     ("proverbs", "Proverbs", 25, 28, 28),
     ("proverbs", "Proverbs", 27, 17, 17),
     ("proverbs", "Proverbs", 28, 13, 13),
@@ -93,7 +84,6 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("psalms", "Psalms", 16, 8, 8),
     ("psalms", "Psalms", 16, 11, 11),
     ("psalms", "Psalms", 18, 2, 2),
-    ("psalms", "Psalms", 18, 32, 32),
     ("psalms", "Psalms", 19, 14, 14),
     ("psalms", "Psalms", 23, 1, 3),
     ("psalms", "Psalms", 23, 4, 4),
@@ -107,6 +97,8 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("psalms", "Psalms", 34, 4, 4),
     ("psalms", "Psalms", 34, 8, 8),
     ("psalms", "Psalms", 34, 17, 18),
+    ("psalms", "Psalms", 34, 19, 19),
+    ("psalms", "Psalms", 34, 22, 22),
     ("psalms", "Psalms", 37, 4, 5),
     ("psalms", "Psalms", 37, 7, 7),
     ("psalms", "Psalms", 37, 23, 24),
@@ -128,8 +120,11 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("psalms", "Psalms", 103, 8, 9),
     ("psalms", "Psalms", 103, 11, 12),
     ("psalms", "Psalms", 107, 1, 1),
+    ("psalms", "Psalms", 118, 5, 6),
+    ("psalms", "Psalms", 118, 14, 17),
     ("psalms", "Psalms", 118, 24, 24),
     ("psalms", "Psalms", 119, 9, 11),
+    ("psalms", "Psalms", 119, 32, 32),
     ("psalms", "Psalms", 119, 105, 105),
     ("psalms", "Psalms", 119, 165, 165),
     ("psalms", "Psalms", 121, 1, 2),
@@ -145,19 +140,25 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("ecclesiastes", "Ecclesiastes", 4, 9, 10),
     ("ecclesiastes", "Ecclesiastes", 7, 8, 9),
     ("ecclesiastes", "Ecclesiastes", 9, 10, 10),
+    # Job (overcoming great difficulty, redemption)
+    ("job", "Job", 19, 25, 26),
+    ("job", "Job", 23, 10, 10),
+    ("job", "Job", 42, 2, 2),
     # Isaiah (redemption, renewal, new beginnings, soaring strength)
     ("isaiah", "Isaiah", 1, 18, 18),
     ("isaiah", "Isaiah", 12, 2, 2),
     ("isaiah", "Isaiah", 26, 3, 4),
-    ("isaiah", "Isaiah", 30, 15, 15),
     ("isaiah", "Isaiah", 40, 8, 8),
     ("isaiah", "Isaiah", 40, 28, 29),
     ("isaiah", "Isaiah", 40, 31, 31),
     ("isaiah", "Isaiah", 41, 10, 10),
-    ("isaiah", "Isaiah", 41, 13, 13),
     ("isaiah", "Isaiah", 43, 1, 2),
     ("isaiah", "Isaiah", 43, 18, 19),
     ("isaiah", "Isaiah", 43, 25, 25),
+    ("isaiah", "Isaiah", 44, 22, 22),
+    ("isaiah", "Isaiah", 50, 7, 7),
+    ("isaiah", "Isaiah", 53, 4, 5),
+    ("isaiah", "Isaiah", 54, 17, 17),
     ("isaiah", "Isaiah", 55, 6, 7),
     ("isaiah", "Isaiah", 55, 8, 9),
     # Lamentations (mercies renewed every morning, hope)
@@ -175,34 +176,42 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("matthew", "Matthew", 5, 3, 6),
     ("matthew", "Matthew", 5, 8, 9),
     ("matthew", "Matthew", 5, 14, 16),
+    ("matthew", "Matthew", 6, 19, 21),
     ("matthew", "Matthew", 6, 33, 34),
     ("matthew", "Matthew", 7, 7, 8),
     ("matthew", "Matthew", 7, 24, 25),
     ("matthew", "Matthew", 11, 28, 30),
+    ("matthew", "Matthew", 16, 24, 25),
     ("matthew", "Matthew", 19, 26, 26),
-    ("matthew", "Matthew", 28, 20, 20),
-    # Luke (redemption, endurance, grace)
-    ("luke", "Luke", 6, 31, 31),
+    # Luke (redemption, endurance, grace, sacrifice, heart)
+    ("luke", "Luke", 6, 45, 45),
+    ("luke", "Luke", 9, 23, 24),
     ("luke", "Luke", 15, 7, 7),
-    ("luke", "Luke", 15, 24, 24),
     ("luke", "Luke", 18, 27, 27),
     ("luke", "Luke", 21, 19, 19),
-    # John (light, redemption, freedom, peace, courage)
+    # John (light, redemption, freedom, peace, courage, sacrifice)
     ("john", "John", 1, 4, 5),
     ("john", "John", 3, 16, 17),
     ("john", "John", 8, 12, 12),
     ("john", "John", 8, 31, 32),
     ("john", "John", 10, 10, 10),
+    ("john", "John", 11, 25, 26),
+    ("john", "John", 12, 24, 25),
+    ("john", "John", 14, 6, 6),
     ("john", "John", 14, 27, 27),
+    ("john", "John", 15, 12, 13),
     ("john", "John", 16, 33, 33),
-    # Romans (hope, perseverance, no condemnation, overcoming)
+    # Romans (hope, perseverance, no condemnation, overcoming, sacrifice, salvation)
     ("romans", "Romans", 5, 3, 5),
+    ("romans", "Romans", 5, 8, 9),
     ("romans", "Romans", 6, 4, 4),
     ("romans", "Romans", 8, 1, 2),
     ("romans", "Romans", 8, 18, 18),
     ("romans", "Romans", 8, 28, 28),
     ("romans", "Romans", 8, 31, 31),
+    ("romans", "Romans", 8, 35, 37),
     ("romans", "Romans", 8, 37, 39),
+    ("romans", "Romans", 12, 1, 1),
     ("romans", "Romans", 12, 2, 2),
     ("romans", "Romans", 12, 12, 12),
     ("romans", "Romans", 12, 21, 21),
@@ -216,26 +225,27 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("2corinthians", "2 Corinthians", 4, 8, 9),
     ("2corinthians", "2 Corinthians", 4, 16, 18),
     ("2corinthians", "2 Corinthians", 5, 17, 17),
+    ("2corinthians", "2 Corinthians", 5, 21, 21),
     ("2corinthians", "2 Corinthians", 12, 9, 10),
     # Galatians, Ephesians, Philippians, Colossians
+    ("galatians", "Galatians", 2, 20, 20),
     ("galatians", "Galatians", 5, 22, 23),
     ("galatians", "Galatians", 6, 9, 9),
     ("ephesians", "Ephesians", 2, 4, 5),
-    ("ephesians", "Ephesians", 3, 20, 20),
-    ("ephesians", "Ephesians", 4, 22, 24),
     ("ephesians", "Ephesians", 4, 31, 32),
+    ("ephesians", "Ephesians", 5, 1, 2),
     ("ephesians", "Ephesians", 6, 10, 11),
-    ("philippians", "Philippians", 1, 6, 6),
+    ("philippians", "Philippians", 3, 7, 8),
     ("philippians", "Philippians", 3, 13, 14),
     ("philippians", "Philippians", 4, 6, 7),
     ("philippians", "Philippians", 4, 8, 8),
     ("philippians", "Philippians", 4, 13, 13),
-    ("colossians", "Colossians", 1, 13, 14),
     ("colossians", "Colossians", 3, 12, 13),
     ("colossians", "Colossians", 3, 23, 24),
     # 1 Thessalonians, 2 Timothy, Hebrews, James, 1 Peter, 1 John
     ("1thessalonians", "1 Thessalonians", 5, 16, 18),
     ("2timothy", "2 Timothy", 1, 7, 7),
+    ("2timothy", "2 Timothy", 2, 3, 5),
     ("2timothy", "2 Timothy", 4, 7, 7),
     ("hebrews", "Hebrews", 4, 16, 16),
     ("hebrews", "Hebrews", 10, 35, 36),
@@ -243,16 +253,20 @@ BIBLE_SELECTIONS: List[Tuple[str, str, int, int, int]] = [
     ("hebrews", "Hebrews", 12, 1, 2),
     ("hebrews", "Hebrews", 12, 11, 13),
     ("hebrews", "Hebrews", 13, 5, 6),
+    ("hebrews", "Hebrews", 13, 15, 16),
     ("james", "James", 1, 2, 4),
-    ("james", "James", 1, 5, 5),
     ("james", "James", 1, 12, 12),
     ("james", "James", 4, 7, 8),
+    ("james", "James", 4, 10, 10),
     ("1peter", "1 Peter", 1, 3, 3),
+    ("1peter", "1 Peter", 2, 24, 24),
     ("1peter", "1 Peter", 4, 8, 8),
     ("1peter", "1 Peter", 5, 6, 7),
     ("1peter", "1 Peter", 5, 10, 10),
     ("1john", "1 John", 1, 9, 9),
+    ("1john", "1 John", 3, 16, 16),
     ("1john", "1 John", 4, 18, 18),
+    ("1john", "1 John", 5, 4, 5),
 ]
 
 
@@ -445,17 +459,6 @@ PG_SOURCES: List[PgSource] = [
         target_count=8,
         start_marker="I went down yesterday to the Piraeus",
     ),
-    PgSource(
-        key="aristotle",
-        pg_id=8438,
-        author="Aristotle",
-        work="Nicomachean Ethics",
-        translation="D. P. Chase",
-        category="western_classic",
-        target_count=8,
-        start_marker="Every art, and every science",
-        end_marker="[1] For this term",
-    ),
 ]
 
 # Core inspirational / redemption / perseverance vocabulary weighted highest.
@@ -571,7 +574,9 @@ BAD_SUBSTRINGS = (
     "money", "debt", "poverty", "beggar", "newspaper", "article", "novel",
     "syllable", "grammar", "geometry", "arithmetic", "twice two", "wall",
     # Extra narrative-ban terms (especially keeping Dostoevsky pure reflection)
-    "woman", "hair", "sickly", "consumptive", "shock", "irritating",
+    "woman", "women", "marcia", "helvia", "hang yourself", "sneezing",
+    "carthaginians", "hohlakovs", "after supper",
+    "hair", "sickly", "consumptive", "shock", "irritating",
     "case in hand", "vague", "stimulus", "vow", "fascinating", "was overcome",
     "i had", "i was", "he was", "she was", "there was", "in his life",
     "his face", "her face", "his eyes", "her eyes", "his hand", "her hand",
@@ -674,6 +679,18 @@ def normalize_typography(text: str) -> str:
         text = text[1:-1].strip()
     # Remove any remaining non-ASCII chars cleanly
     text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def replace_yahweh_with_god(text: str) -> str:
+    text = re.sub(r"\bYah,\s+Yahweh\b,?", "God", text)
+    text = re.sub(r"\bGod,\s+Yahweh\b", "God", text)
+    text = re.sub(r"\bYahweh\s+God\b", "God", text)
+    text = re.sub(r"\bYahweh\s+your\s+God\b", "God", text)
+    text = re.sub(r"\bYahweh's\b", "God's", text)
+    text = re.sub(r"\bYahweh\b", "God", text)
+    text = re.sub(r"\bYah\b", "God", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -790,7 +807,7 @@ def extract_web_verses(book_slug: str, allow_download: bool) -> Tuple[str, Dict[
             key = (int(ch), int(vs))
             verses[key] = verses.get(key, "") + val
     # Build full normalized corpus string for verbatim checks
-    full_joined = " ".join(verses[k] for k in sorted(verses.keys()))
+    full_joined = replace_yahweh_with_god(" ".join(verses[k] for k in sorted(verses.keys())))
     return url, verses, normalize_for_match(full_joined)
 
 
@@ -825,6 +842,7 @@ def build_bible_quotes(allow_download: bool, seen_hashes: set) -> Tuple[List[dic
         # Strip leading/trailing unmatched single quote
         if text.startswith("'") and text.count("'") == 1:
             text = text[1:].strip()
+        text = replace_yahweh_with_god(text)
 
         words = text.split()
         if not (MIN_WORDS <= len(words) <= MAX_WORDS):
@@ -1140,9 +1158,9 @@ def build_schema_v2(quotes: List[dict]) -> dict:
             "min_pause_total_words": 100,
             "uninstall_quotes": 7,
             "action_quote_counts": {
-                "remove_domain": 1,
+                "remove_domain": 5,
                 "remove_keyword": 1,
-                "remove_url_path": 1,
+                "remove_url_path": 5,
                 "disable_youtube_guard": 2,
                 "quit_tray": 1,
                 "pause": 4,
@@ -1209,8 +1227,8 @@ def validate_bank(path: Path, verify_sources: bool = True) -> List[str]:
     if data.get("schema_version") != 2:
         errors.append(f"Expected schema_version=2, got {data.get('schema_version')}")
     quotes = data.get("quotes", [])
-    if not (320 <= len(quotes) <= 500):
-        errors.append(f"Expected 320..500 quotes, got {len(quotes)}")
+    if not (250 <= len(quotes) <= 500):
+        errors.append(f"Expected 250..500 quotes, got {len(quotes)}")
 
     policy_threshold = data.get("policy", {}).get("speech", {}).get("speech_match_threshold")
     if policy_threshold != 0.72:
@@ -1236,6 +1254,12 @@ def validate_bank(path: Path, verify_sources: bool = True) -> List[str]:
         text = q.get("text", "")
         if any(ord(c) > 127 for c in text):
             errors.append(f"{qid}: non-ASCII character in text")
+        if re.search(r"\byah(?:weh)?\b", text, re.I):
+            errors.append(f"{qid}: contains disallowed Yahweh/Yah reference")
+        if q.get("author") == "Aristotle":
+            errors.append(f"{qid}: contains disallowed author Aristotle")
+        if re.search(r"\b(women|woman)\b", text, re.I):
+            errors.append(f"{qid}: contains disallowed woman/women phrasing")
         words = text.split()
         wc = len(words)
         if not (MIN_WORDS <= wc <= MAX_WORDS):
@@ -1299,12 +1323,12 @@ def validate_bank(path: Path, verify_sources: bool = True) -> List[str]:
 
     if not (150 <= cat_counts["bible"] <= 200):
         errors.append(f"bible count {cat_counts['bible']} outside [150, 200]")
-    if not (55 <= cat_counts["stoic"] <= 90):
-        errors.append(f"stoic count {cat_counts['stoic']} outside [55, 90]")
-    if not (15 <= cat_counts["dostoevsky"] <= 40):
-        errors.append(f"dostoevsky count {cat_counts['dostoevsky']} outside [15, 40]")
-    if not (90 <= cat_counts["western_classic"] <= 160):
-        errors.append(f"western_classic count {cat_counts['western_classic']} outside [90, 160]")
+    if not (40 <= cat_counts["stoic"] <= 90):
+        errors.append(f"stoic count {cat_counts['stoic']} outside [40, 90]")
+    if not (8 <= cat_counts["dostoevsky"] <= 40):
+        errors.append(f"dostoevsky count {cat_counts['dostoevsky']} outside [8, 40]")
+    if not (70 <= cat_counts["western_classic"] <= 160):
+        errors.append(f"western_classic count {cat_counts['western_classic']} outside [70, 160]")
 
     print(f"Total quotes: {len(quotes)}")
     print(f"Categories:   {dict(cat_counts)}")

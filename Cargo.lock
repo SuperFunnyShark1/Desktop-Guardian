@@ -581,7 +581,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
  "shared",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "eframe",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "service"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "catguard_core",
  "ort",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -4326,7 +4326,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tray"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "shared",
  "tray-icon",
@@ -4548,7 +4548,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "serde_json",

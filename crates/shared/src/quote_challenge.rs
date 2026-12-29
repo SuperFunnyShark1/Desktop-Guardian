@@ -192,9 +192,9 @@ pub struct ChallengePolicy {
 impl Default for ChallengePolicy {
     fn default() -> Self {
         let mut action_quote_counts = HashMap::new();
-        action_quote_counts.insert(ChallengeActionKind::RemoveDomain, 1);
+        action_quote_counts.insert(ChallengeActionKind::RemoveDomain, 5);
         action_quote_counts.insert(ChallengeActionKind::RemoveKeyword, 1);
-        action_quote_counts.insert(ChallengeActionKind::RemoveUrlPath, 1);
+        action_quote_counts.insert(ChallengeActionKind::RemoveUrlPath, 5);
         action_quote_counts.insert(ChallengeActionKind::DisableYoutubeGuard, 2);
         action_quote_counts.insert(ChallengeActionKind::QuitTray, 1);
         action_quote_counts.insert(ChallengeActionKind::Pause, DEFAULT_PAUSE_MIN_QUOTES);
@@ -1677,11 +1677,13 @@ mod tests {
             bank.policy.mic_skip_extra_quote_mode,
             MicSkipExtraQuoteMode::OncePerSession
         );
-        assert!((320..=500).contains(&bank.quotes.len()));
+        assert!((250..=500).contains(&bank.quotes.len()));
         assert!((150..=200).contains(&bank.by_category(QuoteCategory::Bible).len()));
-        assert!((55..=90).contains(&bank.by_category(QuoteCategory::Stoic).len()));
-        assert!((15..=40).contains(&bank.by_category(QuoteCategory::Dostoevsky).len()));
-        assert!((90..=160).contains(&bank.by_category(QuoteCategory::WesternClassic).len()));
+        assert!((40..=90).contains(&bank.by_category(QuoteCategory::Stoic).len()));
+        assert!((8..=40).contains(&bank.by_category(QuoteCategory::Dostoevsky).len()));
+        assert!((70..=160).contains(&bank.by_category(QuoteCategory::WesternClassic).len()));
+        assert_eq!(base_quote_count(&bank, ChallengeActionKind::RemoveDomain), 5);
+        assert_eq!(base_quote_count(&bank, ChallengeActionKind::RemoveUrlPath), 5);
         assert!(!bank.smartwatch_hooks.enabled);
         assert!(
             bank.policy.speech.speech_match_threshold <= 0.75,
@@ -1692,6 +1694,27 @@ mod tests {
             assert!(
                 !q.explanation.trim().is_empty(),
                 "quote {} is missing an explanation",
+                q.id
+            );
+            assert!(
+                !q.text.to_ascii_lowercase().contains("yahweh"),
+                "quote {} should not contain 'Yahweh'",
+                q.id
+            );
+            assert_ne!(
+                q.author, "Aristotle",
+                "quote {} should not be authored by Aristotle",
+                q.id
+            );
+            let words_lower: Vec<String> = q
+                .text
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            assert!(
+                !words_lower.iter().any(|w| w == "woman" || w == "women"),
+                "quote {} should not contain woman/women",
                 q.id
             );
         }
@@ -1796,11 +1819,11 @@ mod tests {
             Ok(1)
         );
         // Long segment (> 45 chars): max distance 2
-        let long_seg = "The fear of Yahweh is the beginning of knowledge and wisdom.";
+        let long_seg = "The fear of God is the beginning of knowledge and wisdom today.";
         assert_eq!(
             verify_segment_response(
                 long_seg,
-                "the fear of yahweh is the begining of knowlege and wisdom.",
+                "the fear of god is the begining of knowlege and wisdom today.",
                 &policy
             ),
             Ok(2)
@@ -1835,8 +1858,8 @@ mod tests {
         let key = [7u8; 32];
         let mut view = mgr
             .start_session_seeded_at(
-                ProtectedAction::RemoveDomain {
-                    domain: "example.com".to_string(),
+                ProtectedAction::RemoveKeyword {
+                    keyword: "decoy".to_string(),
                 },
                 99,
                 1000,
@@ -1950,8 +1973,8 @@ mod tests {
             } => {
                 assert_eq!(
                     action,
-                    ProtectedAction::RemoveDomain {
-                        domain: "example.com".to_string()
+                    ProtectedAction::RemoveKeyword {
+                        keyword: "decoy".to_string()
                     }
                 );
                 assert_eq!(completed_quote_ids.len(), 2);
@@ -2045,6 +2068,37 @@ mod tests {
             .advance_at(&sid, StepSubmission::DevSkipStep, &key, 1419 + 300)
             .unwrap_err();
         assert!(err.contains("5 minutes of inactivity"));
+    }
+
+    #[test]
+    fn remove_domain_and_url_path_require_five_quotes() {
+        let mut mgr = QuoteChallengeManager::embedded(
+            RecentQuoteHistory::default(),
+            AudioManifest::default(),
+        );
+        let domain_view = mgr
+            .start_session_seeded_at(
+                ProtectedAction::RemoveDomain {
+                    domain: "example.com".to_string(),
+                },
+                42,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(domain_view.total_quotes, 5);
+        assert_eq!(domain_view.current_quote.category, QuoteCategory::Bible);
+
+        let url_view = mgr
+            .start_session_seeded_at(
+                ProtectedAction::RemoveUrlPath {
+                    url_path: "example.com/section".to_string(),
+                },
+                43,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(url_view.total_quotes, 5);
+        assert_eq!(url_view.current_quote.category, QuoteCategory::Bible);
     }
 
     #[test]

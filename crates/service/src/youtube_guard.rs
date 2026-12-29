@@ -22,7 +22,7 @@ use crate::youtube_fetch::{MetaLookup, YouTubeMetadataProvider, YouTubeThumbnail
 const VERDICT_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const ERROR_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_VERDICT_CACHE_ENTRIES: usize = 500;
-const MAX_RECENT_EVALS: usize = 10;
+const MAX_RECENT_EVALS: usize = 25;
 
 pub type LogCallback = Arc<dyn Fn(&str) + Send + Sync>;
 

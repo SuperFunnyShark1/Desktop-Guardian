@@ -11,7 +11,9 @@ use shared::ipc::{Request, RequestEnvelope, Response};
 use shared::keywords::match_keyword;
 use shared::pipe::send_request;
 use shared::schema::unix_now_secs;
-use shared::youtube::{extract_youtube_video_id, YoutubeBudgetStatus, YoutubeEvalRecord};
+use shared::youtube::{
+    extract_youtube_video_id, is_youtube_proxy_url, YoutubeBudgetStatus, YoutubeEvalRecord,
+};
 
 pub const POLL_INTERVAL_MS: u64 = 500;
 pub const STATUS_REFRESH_SECS: u64 = 5;
@@ -43,22 +45,90 @@ pub struct UnproductiveCandidate {
 }
 
 const BROWSER_AUMID_TOKENS: &[&str] = &[
-    "vivaldi", "chrome", "msedge", "brave", "firefox", "mozilla", "opera",
+    "vivaldi",
+    "chrome",
+    "msedge",
+    "brave",
+    "firefox",
+    "mozilla",
+    "opera",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "zen",
+    "thorium",
+    "chromium",
+    "arc",
+    "mullvad",
+    "palemoon",
+    "duckduckgo",
+    "falkon",
+    "midori",
+    "slimjet",
+    "iron",
+    "yandex",
+    "sidekick",
+    "wavebox",
+    "comet",
+    "dia",
 ];
 
 /// Returns `true` when an SMTC `SourceAppUserModelId` belongs to a supported
-/// browser (strictly excluding Steam).
-pub fn is_browser_aumid(aumid: &str) -> bool {
+/// or dynamically discovered browser (strictly excluding Steam).
+pub fn is_browser_aumid_with_extras(aumid: &str, extra_stems: &[String]) -> bool {
     let lower = aumid.to_ascii_lowercase();
     if lower.contains("steam") {
         return false;
     }
-    BROWSER_AUMID_TOKENS.iter().any(|tok| lower.contains(tok))
+    let segments: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let token_matches = |tok: &str| {
+        if tok.is_empty() {
+            return false;
+        }
+        if tok.len() >= 5 {
+            lower.contains(tok)
+        } else {
+            segments
+                .iter()
+                .any(|&seg| seg == tok || seg == format!("{tok}browser"))
+        }
+    };
+    BROWSER_AUMID_TOKENS.iter().any(|tok| token_matches(tok))
+        || extra_stems.iter().any(|stem| token_matches(stem.as_str()))
 }
 
+/// Returns `true` when an SMTC `SourceAppUserModelId` belongs to a supported
+/// browser (strictly excluding Steam).
+#[cfg(test)]
+pub fn is_browser_aumid(aumid: &str) -> bool {
+    is_browser_aumid_with_extras(aumid, &[])
+}
+
+const TRAILING_BROWSER_SUFFIXES: &[&str] = &[
+    " - vivaldi",
+    " - google chrome",
+    " - microsoft edge",
+    " - microsoft​ edge",
+    " - brave",
+    " - mozilla firefox",
+    " - opera",
+    " - opera gx",
+    " - librewolf",
+    " - waterfox",
+    " - floorp",
+    " - zen browser",
+    " - thorium",
+    " - chromium",
+    " - arc",
+];
+
 /// Normalizes a media session or YouTube video title for comparison:
-/// trims, lowercases, strips a leading `"(N) "` badge, strips trailing
-/// `" - youtube"`, and collapses whitespace.
+/// trims, lowercases, strips a leading `"(N) "` badge, strips optional trailing
+/// `" - <Browser>"` suffix, strips trailing `" - youtube"`, and collapses
+/// whitespace.
 pub fn normalize_media_title(s: &str) -> String {
     let mut t = s.trim().to_lowercase();
     if let Some(rest) = t.strip_prefix('(') {
@@ -67,6 +137,12 @@ pub fn normalize_media_title(s: &str) -> String {
             if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
                 t = rest[close_idx + 1..].trim_start().to_string();
             }
+        }
+    }
+    for suffix in TRAILING_BROWSER_SUFFIXES {
+        if let Some(stripped) = t.strip_suffix(suffix) {
+            t = stripped.trim_end().to_string();
+            break;
         }
     }
     if let Some(stripped) = t.strip_suffix(" - youtube") {
@@ -268,7 +344,92 @@ pub const BROWSER_EXES: &[&str] = &[
     "vivaldi.exe",
     "firefox.exe",
     "opera.exe",
+    "opera_gx.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "floorp.exe",
+    "zen.exe",
+    "thorium.exe",
+    "chromium.exe",
+    "arc.exe",
+    "mullvadbrowser.exe",
+    "palemoon.exe",
+    "duckduckgo.exe",
+    "falkon.exe",
+    "midori.exe",
+    "slimjet.exe",
+    "iron.exe",
+    "yandex.exe",
+    "sidekick.exe",
+    "wavebox.exe",
+    "comet.exe",
+    "dia.exe",
 ];
+
+/// Parses the executable basename (e.g. `"zen.exe"`) from a Windows
+/// `StartMenuInternet` shell command string.
+pub fn parse_command_exe_basename(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_path = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        &trimmed[..idx + 4]
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let base = exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_path)
+        .trim()
+        .to_ascii_lowercase();
+    (base.ends_with(".exe") && base.len() > 4).then_some(base)
+}
+
+const CHROMELESS_GENERIC_YT_TITLES: &[&str] = &[
+    "youtube",
+    "home",
+    "subscriptions",
+    "library",
+    "history",
+    "you",
+    "watch later",
+    "liked videos",
+    "notifications",
+    "explore",
+    "shorts",
+    "trending",
+    "playlists",
+];
+
+/// Returns `true` when a chromeless window title (e.g. a `--app=` YouTube PWA
+/// with no readable address bar) appears to show an active YouTube video watch
+/// page rather than navigation chrome.
+pub fn is_chromeless_youtube_watch_title(title: &str) -> bool {
+    let mut lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for suffix in TRAILING_BROWSER_SUFFIXES {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            lower = stripped.trim_end().to_string();
+            break;
+        }
+    }
+    let Some(before_yt) = lower.strip_suffix(" - youtube") else {
+        return false;
+    };
+    let video_part = before_yt.trim();
+    if video_part.is_empty() {
+        return false;
+    }
+    !CHROMELESS_GENERIC_YT_TITLES
+        .iter()
+        .any(|&g| video_part == g)
+}
 
 /// Domains where the keyword watcher must never trigger `WM_CLOSE` (e.g., AI
 /// chat interfaces or repository management pages). Matches exact host or
@@ -554,6 +715,10 @@ mod win_watcher {
 
     use shared::ipc::{Request, RequestEnvelope, Response};
     use shared::pipe::send_request;
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use windows::core::VARIANT;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
@@ -570,7 +735,14 @@ mod win_watcher {
         TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_DocumentControlTypeId,
         UIA_EditControlTypeId, UIA_ToolBarControlTypeId, UIA_ValuePatternId,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, REG_SZ,
+    };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -579,24 +751,372 @@ mod win_watcher {
         VK_CONTROL, VK_MENU, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        PostMessageW, WM_CLOSE,
+        GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
     };
 
     use super::{
         decide_youtube_block_action, evaluate_browser_check, extract_url_host,
-        extract_youtube_video_id, find_playing_unproductive_video, is_browser_aumid,
-        is_browser_exe, is_vivaldi_address_bar_meta, is_vivaldi_exe,
-        is_webpage_input_from_ancestors, log_event, record_youtube_watch_time, refresh_policy,
+        extract_youtube_video_id, find_playing_unproductive_video, is_browser_aumid_with_extras,
+        is_browser_exe, is_chromeless_youtube_watch_title, is_vivaldi_address_bar_meta,
+        is_vivaldi_exe, is_webpage_input_from_ancestors, is_youtube_proxy_url, log_event,
+        media_titles_match, parse_command_exe_basename, record_youtube_watch_time, refresh_policy,
         should_close_with_cooldown, title_matches_youtube_video, unix_now_secs,
         BrowserMediaSnapshot, UnproductiveCandidate, UnproductiveWatchAccumulator,
-        WatchTickAction, YoutubeBlockAction, CLOSE_COOLDOWN_MS, DEFAULT_ALLOWLISTED_DOMAINS,
-        POLL_INTERVAL_MS, STATUS_REFRESH_SECS, YT_ERROR_TTL_SECS, YT_PENDING_TTL_SECS,
-        YT_RETRY_SOON_TTL_SECS, YT_VERDICT_TTL_SECS,
+        WatchTickAction, YoutubeBlockAction, BROWSER_EXES, CLOSE_COOLDOWN_MS,
+        DEFAULT_ALLOWLISTED_DOMAINS, POLL_INTERVAL_MS, STATUS_REFRESH_SECS, YT_ERROR_TTL_SECS,
+        YT_PENDING_TTL_SECS, YT_RETRY_SOON_TTL_SECS, YT_VERDICT_TTL_SECS,
     };
 
     const MAX_CHROME_BFS_NODES: usize = 300;
     const SLOW_UIA_WARN_MS: u128 = 300;
+    const REGISTRY_REFRESH_SECS: u64 = 60;
+    const REGISTRY_ONDEMAND_COOLDOWN_SECS: u64 = 5;
+
+    const NON_BROWSER_EXCLUDED_EXES: &[&str] = &[
+        "steam.exe",
+        "steamwebhelper.exe",
+        "code.exe",
+        "discord.exe",
+        "spotify.exe",
+        "guard-gui.exe",
+        "guard-tray.exe",
+        "slack.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "obsidian.exe",
+        "notion.exe",
+        "wt.exe",
+        "windowsterminal.exe",
+        "studio64.exe",
+        "explorer.exe",
+    ];
+
+    const KNOWN_BROWSER_BRANDS: &[&str] = &[
+        "google chrome",
+        "microsoft edge",
+        "brave",
+        "vivaldi",
+        "firefox",
+        "opera",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "zen browser",
+        "thorium",
+        "chromium",
+        "mullvad browser",
+        "pale moon",
+        "duckduckgo",
+        "falkon",
+        "midori",
+        "slimjet",
+        "srware iron",
+        "yandex",
+    ];
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..len as usize])
+        }
+    }
+
+    fn is_browser_window_class(cls: &str) -> bool {
+        cls.starts_with("Chrome_WidgetWin_") || cls.eq_ignore_ascii_case("MozillaWindowClass")
+    }
+
+    fn read_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let sub_w = to_wide_null(OsStr::new(subkey));
+        let mut hkey: HKEY = ptr::null_mut();
+        let st = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+        if st != ERROR_SUCCESS || hkey.is_null() {
+            return None;
+        }
+        let val_w = value_name.map(|n| to_wide_null(OsStr::new(n)));
+        let name_ptr = val_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+        let mut val_type = 0u32;
+        let mut len = 0u32;
+        let st1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                ptr::null(),
+                &mut val_type,
+                ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if st1 != ERROR_SUCCESS || val_type != REG_SZ || len == 0 || len > 4096 {
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let st2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                ptr::null(),
+                &mut val_type,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if st2 != ERROR_SUCCESS {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&ch| ch != 0)
+            .collect();
+        let out = String::from_utf16_lossy(&u16s).trim().to_string();
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn scan_start_menu_internet_browsers() -> HashSet<String> {
+        let mut found = HashSet::new();
+        let base = r"SOFTWARE\Clients\StartMenuInternet";
+        let base_w = to_wide_null(OsStr::new(base));
+
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let mut hkey: HKEY = ptr::null_mut();
+            if unsafe {
+                RegOpenKeyExW(
+                    root,
+                    base_w.as_ptr(),
+                    0,
+                    KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                    &mut hkey,
+                )
+            } != ERROR_SUCCESS
+                || hkey.is_null()
+            {
+                continue;
+            }
+            let mut index = 0u32;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let er = unsafe {
+                    RegEnumKeyExW(
+                        hkey,
+                        index,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                };
+                if er != ERROR_SUCCESS {
+                    break;
+                }
+                let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let cmd_key = format!(r"{base}\{sub}\shell\open\command");
+                if let Some(cmd) = read_reg_sz(root, &cmd_key, None) {
+                    if let Some(exe) = parse_command_exe_basename(&cmd) {
+                        found.insert(exe);
+                    }
+                }
+                index += 1;
+            }
+            unsafe {
+                RegCloseKey(hkey);
+            }
+        }
+        found
+    }
+
+    fn read_pe_browser_identity(path: &Path, known_exes: &HashSet<String>) -> bool {
+        unsafe fn query_str(block: &[u8], subblock: &str) -> Option<String> {
+            let sub_w = to_wide_null(OsStr::new(subblock));
+            let mut val_ptr: *mut core::ffi::c_void = ptr::null_mut();
+            let mut len_chars: u32 = 0;
+            if VerQueryValueW(
+                block.as_ptr().cast(),
+                sub_w.as_ptr(),
+                &mut val_ptr,
+                &mut len_chars,
+            ) == 0
+                || val_ptr.is_null()
+                || len_chars == 0
+            {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(val_ptr as *const u16, len_chars as usize);
+            let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..nul]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+
+        let path_w = to_wide_null(path.as_os_str());
+        let mut handle = 0u32;
+        let size = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut handle) };
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return false;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if unsafe { GetFileVersionInfoW(path_w.as_ptr(), 0, size, buf.as_mut_ptr().cast()) } == 0 {
+            return false;
+        }
+
+        let mut codepages = Vec::new();
+        let trans_w = to_wide_null(OsStr::new(r"\VarFileInfo\Translation"));
+        let mut t_ptr: *mut core::ffi::c_void = ptr::null_mut();
+        let mut t_bytes = 0u32;
+        if unsafe { VerQueryValueW(buf.as_ptr().cast(), trans_w.as_ptr(), &mut t_ptr, &mut t_bytes) }
+            != 0
+            && !t_ptr.is_null()
+            && t_bytes >= 4
+        {
+            let pairs =
+                unsafe { std::slice::from_raw_parts(t_ptr as *const [u16; 2], (t_bytes as usize) / 4) };
+            for &[lang, cp] in pairs {
+                codepages.push(format!("{lang:04x}{cp:04x}"));
+            }
+        }
+        for fb in ["040904b0", "040904e4", "000004b0"] {
+            if !codepages.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
+                codepages.push(fb.to_string());
+            }
+        }
+
+        for cp in &codepages {
+            if let Some(orig) =
+                unsafe { query_str(&buf, &format!(r"\StringFileInfo\{cp}\OriginalFilename")) }
+            {
+                let orig_lc = orig.to_ascii_lowercase();
+                if BROWSER_EXES.iter().any(|b| *b == orig_lc) || known_exes.contains(&orig_lc) {
+                    return true;
+                }
+            }
+            if let Some(prod) =
+                unsafe { query_str(&buf, &format!(r"\StringFileInfo\{cp}\ProductName")) }
+            {
+                let prod_lc = prod.to_ascii_lowercase();
+                if KNOWN_BROWSER_BRANDS.iter().any(|b| prod_lc.contains(b)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    struct DynamicBrowserRegistry {
+        known_exes: HashSet<String>,
+        extra_stems: Vec<String>,
+        pe_browser_paths: HashMap<String, bool>,
+        last_registry_scan: Instant,
+    }
+
+    impl DynamicBrowserRegistry {
+        fn new() -> Self {
+            let mut reg = Self {
+                known_exes: HashSet::new(),
+                extra_stems: Vec::new(),
+                pe_browser_paths: HashMap::new(),
+                last_registry_scan: Instant::now() - Duration::from_secs(REGISTRY_REFRESH_SECS),
+            };
+            reg.refresh_from_registry(true);
+            reg
+        }
+
+        fn add_discovered_exe(&mut self, exe_lc: &str) {
+            if !is_browser_exe(exe_lc) && self.known_exes.insert(exe_lc.to_string()) {
+                let stem = exe_lc.strip_suffix(".exe").unwrap_or(exe_lc).to_string();
+                if !stem.is_empty() && !self.extra_stems.contains(&stem) {
+                    self.extra_stems.push(stem);
+                }
+                log_event(&format!("[browser-discovery] Registered browser executable '{exe_lc}'."));
+            }
+        }
+
+        fn refresh_from_registry(&mut self, force: bool) {
+            let cooldown = if force {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(REGISTRY_ONDEMAND_COOLDOWN_SECS)
+            };
+            if self.last_registry_scan.elapsed() < cooldown {
+                return;
+            }
+            self.last_registry_scan = Instant::now();
+            for exe in scan_start_menu_internet_browsers() {
+                if !NON_BROWSER_EXCLUDED_EXES.contains(&exe.as_str()) {
+                    self.add_discovered_exe(&exe);
+                }
+            }
+        }
+
+        fn maybe_periodic_refresh(&mut self) {
+            if self.last_registry_scan.elapsed() >= Duration::from_secs(REGISTRY_REFRESH_SECS) {
+                self.refresh_from_registry(true);
+            }
+        }
+
+        fn is_browser(&mut self, hwnd: HWND, exe: &str) -> bool {
+            if is_browser_exe(exe) {
+                return true;
+            }
+            let base_lc = exe
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(exe)
+                .trim()
+                .to_ascii_lowercase();
+            if NON_BROWSER_EXCLUDED_EXES.contains(&base_lc.as_str()) {
+                return false;
+            }
+            if self.known_exes.contains(&base_lc) {
+                return true;
+            }
+
+            self.refresh_from_registry(false);
+            if self.known_exes.contains(&base_lc) {
+                return true;
+            }
+
+            let cls = window_class_name(hwnd);
+            if !is_browser_window_class(&cls) {
+                return false;
+            }
+
+            let Some(full_path) = process_full_path(hwnd) else {
+                return false;
+            };
+            let path_key = full_path.to_ascii_lowercase();
+            if let Some(&cached) = self.pe_browser_paths.get(&path_key) {
+                if cached {
+                    self.add_discovered_exe(&base_lc);
+                }
+                return cached;
+            }
+
+            let detected = read_pe_browser_identity(Path::new(&full_path), &self.known_exes);
+            if self.pe_browser_paths.len() > 256 {
+                self.pe_browser_paths.clear();
+            }
+            self.pe_browser_paths.insert(path_key, detected);
+            if detected {
+                self.add_discovered_exe(&base_lc);
+            }
+            detected
+        }
+    }
 
     const WM_APPCOMMAND: u32 = 0x0319;
     const APPCOMMAND_BROWSER_BACKWARD: isize = 1;
@@ -627,8 +1147,9 @@ mod win_watcher {
             .and_then(|op| op.get().ok())
     }
 
-    pub(crate) fn read_browser_media_sessions(
+    pub(crate) fn read_browser_media_sessions_with_extras(
         mgr: &GlobalSystemMediaTransportControlsSessionManager,
+        extra_stems: &[String],
     ) -> Vec<(BrowserMediaSnapshot, GlobalSystemMediaTransportControlsSession)> {
         let Ok(sessions) = mgr.GetSessions() else {
             return Vec::new();
@@ -643,7 +1164,7 @@ mod win_watcher {
                 .SourceAppUserModelId()
                 .map(|s| s.to_string())
                 .unwrap_or_default();
-            if !is_browser_aumid(&app_id) {
+            if !is_browser_aumid_with_extras(&app_id, extra_stems) {
                 continue;
             }
             let playing = sess
@@ -673,6 +1194,13 @@ mod win_watcher {
             ));
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_browser_media_sessions(
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Vec<(BrowserMediaSnapshot, GlobalSystemMediaTransportControlsSession)> {
+        read_browser_media_sessions_with_extras(mgr, &[])
     }
 
     fn seed_cache_from_recent(
@@ -886,7 +1414,7 @@ mod win_watcher {
         }
     }
 
-    fn process_exe_name(hwnd: HWND) -> Option<String> {
+    fn process_full_path(hwnd: HWND) -> Option<String> {
         let mut pid: u32 = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -907,7 +1435,11 @@ mod win_watcher {
         if ok == 0 || size == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    }
+
+    fn process_exe_name(hwnd: HWND) -> Option<String> {
+        let full = process_full_path(hwnd)?;
         Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
     }
 
@@ -1196,12 +1728,15 @@ mod win_watcher {
             policy.keywords.len(),
             policy.recent_evals.len()
         ));
+        let mut browser_reg = DynamicBrowserRegistry::new();
         let mut next_refresh = Instant::now() + Duration::from_secs(STATUS_REFRESH_SECS);
         let mut last_policy_refresh = Instant::now();
         let mut last_closed: HashMap<isize, Instant> = HashMap::new();
         let mut cached_addr_bar: HashMap<isize, IUIAutomationElement> = HashMap::new();
         let mut last_seen_yt: HashMap<isize, (String, Option<String>, Instant)> = HashMap::new();
         let mut yt_block_state: HashMap<(isize, String), (u8, Instant)> = HashMap::new();
+        let mut proxy_block_state: HashMap<isize, (u8, Instant)> = HashMap::new();
+        let mut chromeless_yt_since: HashMap<isize, Instant> = HashMap::new();
         let mut watch_acc = UnproductiveWatchAccumulator::default();
         let mut prev_loop_tick = Instant::now();
         let yt_cache: Arc<Mutex<HashMap<String, YoutubeCacheEntry>>> =
@@ -1218,8 +1753,10 @@ mod win_watcher {
             let now_unix = unix_now_secs();
             let mut watching_unproductive_this_tick = false;
             let mut foreground_unproductive: Option<(HWND, isize, String, String, String, Option<u16>, Option<String>)> = None;
+            let mut chromeless_unverified_block: Option<(HWND, isize, String, String)> = None;
             let mut foreground_video_id: Option<String> = None;
             let mut foreground_browser_exe: Option<String> = None;
+            browser_reg.maybe_periodic_refresh();
             if now >= next_refresh {
                 if let Some(updated) = refresh_policy(pipe_name) {
                     seed_cache_from_recent(&yt_cache, &updated.recent_evals);
@@ -1237,7 +1774,7 @@ mod win_watcher {
                 let hwnd = unsafe { GetForegroundWindow() };
                 if !hwnd.is_null() {
                     if let Some(exe) = process_exe_name(hwnd) {
-                        if is_browser_exe(&exe) {
+                        if browser_reg.is_browser(hwnd, &exe) {
                             let hwnd_key = hwnd as isize;
                             let is_vivaldi = is_vivaldi_exe(&exe);
                             let uia_start = Instant::now();
@@ -1310,7 +1847,64 @@ mod win_watcher {
                             }
 
                             if !closed_by_keyword && policy.youtube_guard_enabled {
-                                let active_video_id = match url_text.as_deref() {
+                                let mut handled_proxy = false;
+                                if let Some(url) = url_text.as_deref() {
+                                    chromeless_yt_since.remove(&hwnd_key);
+                                    if is_youtube_proxy_url(url) {
+                                        handled_proxy = true;
+                                        last_seen_yt.remove(&hwnd_key);
+                                        let (attempts, elapsed) = match proxy_block_state.get(&hwnd_key) {
+                                            Some((a, ts)) => (*a, now.duration_since(*ts)),
+                                            None => (0, Duration::MAX),
+                                        };
+                                        if let Some(action) = decide_youtube_block_action(attempts, elapsed) {
+                                            match action {
+                                                YoutubeBlockAction::NavigateBack => {
+                                                    log_event(&format!(
+                                                        "[youtube-proxy] Blocking proxy front-end URL in {exe} (url=\"{url}\") -> Browser Back."
+                                                    ));
+                                                    send_browser_back(hwnd);
+                                                    proxy_block_state.insert(hwnd_key, (1, now));
+                                                }
+                                                YoutubeBlockAction::CloseTab => {
+                                                    if send_ctrl_w_if_safe(hwnd) {
+                                                        log_event(&format!(
+                                                            "[youtube-proxy] Blocking proxy front-end URL in {exe} (still open) -> Ctrl+W."
+                                                        ));
+                                                        proxy_block_state.insert(hwnd_key, (2, now));
+                                                    } else {
+                                                        proxy_block_state.insert(hwnd_key, (1, now));
+                                                    }
+                                                }
+                                                YoutubeBlockAction::CloseWindow => {
+                                                    if should_close_with_cooldown(
+                                                        &mut last_closed,
+                                                        hwnd_key,
+                                                        now,
+                                                        cooldown,
+                                                    ) {
+                                                        log_event(&format!(
+                                                            "[youtube-proxy] Blocking proxy front-end URL in {exe} (still open) -> WM_CLOSE."
+                                                        ));
+                                                        unsafe {
+                                                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                                        }
+                                                        proxy_block_state.remove(&hwnd_key);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        proxy_block_state.remove(&hwnd_key);
+                                    }
+                                } else {
+                                    proxy_block_state.remove(&hwnd_key);
+                                }
+
+                                let active_video_id = if handled_proxy {
+                                    None
+                                } else {
+                                    match url_text.as_deref() {
                                     Some(url) => {
                                         let vid = extract_youtube_video_id(url);
                                         if let Some(ref id) = vid {
@@ -1332,13 +1926,14 @@ mod win_watcher {
                                         vid
                                     }
                                     None => {
-                                        // Fullscreen / hidden address bar fallback: check window title
-                                        // against the last-seen YouTube video on this HWND (allowed or
-                                        // unproductive) so long fullscreen videos keep being tracked.
+                                        // Fullscreen / hidden address bar / chromeless PWA fallback:
+                                        // 1) check last-seen YouTube video on this HWND,
+                                        // 2) match title against fresh yt_cache verdicts,
+                                        // 3) during 40m lockout, flag unverified chromeless YouTube PWAs.
                                         let title_text = cached_title
                                             .get_or_insert_with(|| window_title(hwnd))
-                                            .as_str();
-                                        last_seen_yt.get_mut(&hwnd_key).and_then(
+                                            .clone();
+                                        let from_last_seen = last_seen_yt.get_mut(&hwnd_key).and_then(
                                             |(id, saved_title, ts)| {
                                                 if now.duration_since(*ts)
                                                     > Duration::from_secs(YT_VERDICT_TTL_SECS)
@@ -1365,7 +1960,7 @@ mod win_watcher {
                                                     }
                                                 }
                                                 if title_matches_youtube_video(
-                                                    title_text,
+                                                    &title_text,
                                                     saved_title.as_deref(),
                                                 ) {
                                                     *ts = now;
@@ -1374,7 +1969,70 @@ mod win_watcher {
                                                     None
                                                 }
                                             },
-                                        )
+                                        );
+
+                                        if from_last_seen.is_some() {
+                                            chromeless_yt_since.remove(&hwnd_key);
+                                            from_last_seen
+                                        } else {
+                                            let from_cache = if title_text
+                                                .to_ascii_lowercase()
+                                                .contains(" - youtube")
+                                            {
+                                                yt_cache.lock().ok().and_then(|map| {
+                                                    map.iter().find_map(|(vid, entry)| match entry {
+                                                        YoutubeCacheEntry::Allowed {
+                                                            decided_at,
+                                                            title: Some(t),
+                                                        }
+                                                        | YoutubeCacheEntry::Unproductive {
+                                                            decided_at,
+                                                            title: Some(t),
+                                                            ..
+                                                        } if now.duration_since(*decided_at)
+                                                            < Duration::from_secs(YT_VERDICT_TTL_SECS)
+                                                            && media_titles_match(&title_text, t) =>
+                                                        {
+                                                            Some((vid.clone(), Some(t.clone())))
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                })
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Some((matched_vid, matched_title)) = from_cache {
+                                                chromeless_yt_since.remove(&hwnd_key);
+                                                last_seen_yt.insert(
+                                                    hwnd_key,
+                                                    (matched_vid.clone(), matched_title, now),
+                                                );
+                                                Some(matched_vid)
+                                            } else {
+                                                if policy.youtube_budget.is_blocking_at(now_unix)
+                                                    && is_chromeless_youtube_watch_title(&title_text)
+                                                {
+                                                    let since = *chromeless_yt_since
+                                                        .entry(hwnd_key)
+                                                        .or_insert(now);
+                                                    if now.duration_since(since)
+                                                        >= Duration::from_secs(2)
+                                                    {
+                                                        chromeless_unverified_block = Some((
+                                                            hwnd,
+                                                            hwnd_key,
+                                                            exe.clone(),
+                                                            title_text,
+                                                        ));
+                                                    }
+                                                } else {
+                                                    chromeless_yt_since.remove(&hwnd_key);
+                                                }
+                                                None
+                                            }
+                                        }
+                                    }
                                     }
                                 };
 
@@ -1480,7 +2138,8 @@ mod win_watcher {
 
                 let active_playing_vid = if let Some(mgr) = smtc_mgr.as_ref() {
                     if !candidates.is_empty() {
-                        let media_sessions = read_browser_media_sessions(mgr);
+                        let media_sessions =
+                            read_browser_media_sessions_with_extras(mgr, &browser_reg.extra_stems);
                         let snapshots: Vec<BrowserMediaSnapshot> =
                             media_sessions.iter().map(|(s, _)| s.clone()).collect();
                         if let Some((playing_vid, sess_idx)) = find_playing_unproductive_video(
@@ -1639,6 +2298,50 @@ mod win_watcher {
                     } else {
                         yt_block_state.remove(&(hwnd_key, video_id));
                     }
+                } else if let Some((hwnd, hwnd_key, exe, title_text)) = chromeless_unverified_block {
+                    let key = (hwnd_key, "__chromeless_yt__".to_string());
+                    let (attempts, elapsed) = match yt_block_state.get(&key) {
+                        Some((a, ts)) => (*a, now.duration_since(*ts)),
+                        None => (0, Duration::MAX),
+                    };
+                    if let Some(action) = decide_youtube_block_action(attempts, elapsed) {
+                        match action {
+                            YoutubeBlockAction::NavigateBack => {
+                                log_event(&format!(
+                                    "[youtube-pwa-bypass] Blocking unverified chromeless YouTube window in {exe} (title=\"{title_text}\", limit active) -> Browser Back."
+                                ));
+                                send_browser_back(hwnd);
+                                yt_block_state.insert(key, (1, now));
+                            }
+                            YoutubeBlockAction::CloseTab => {
+                                if send_ctrl_w_if_safe(hwnd) {
+                                    log_event(&format!(
+                                        "[youtube-pwa-bypass] Blocking chromeless YouTube window in {exe} (still open) -> Ctrl+W."
+                                    ));
+                                    yt_block_state.insert(key, (2, now));
+                                } else {
+                                    yt_block_state.insert(key, (1, now));
+                                }
+                            }
+                            YoutubeBlockAction::CloseWindow => {
+                                if should_close_with_cooldown(
+                                    &mut last_closed,
+                                    hwnd_key,
+                                    now,
+                                    cooldown,
+                                ) {
+                                    log_event(&format!(
+                                        "[youtube-pwa-bypass] Blocking chromeless YouTube window in {exe} (still open) -> WM_CLOSE."
+                                    ));
+                                    unsafe {
+                                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                    }
+                                    yt_block_state.remove(&key);
+                                    chromeless_yt_since.remove(&hwnd_key);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1679,11 +2382,52 @@ mod tests {
         assert!(is_browser_exe("brave.exe"));
         assert!(is_browser_exe("firefox.exe"));
         assert!(is_browser_exe("opera.exe"));
+        assert!(is_browser_exe("zen.exe"));
+        assert!(is_browser_exe("floorp.exe"));
+        assert!(is_browser_exe("librewolf.exe"));
+        assert!(is_browser_exe("thorium.exe"));
+        assert!(is_browser_exe("Arc.exe"));
 
         assert!(!is_browser_exe("guard-gui.exe"));
         assert!(!is_browser_exe("Code.exe"));
         assert!(!is_browser_exe("powershell.exe"));
         assert!(!is_browser_exe("explorer.exe"));
+    }
+
+    #[test]
+    fn parses_registry_browser_commands_and_chromeless_yt_titles() {
+        assert_eq!(
+            parse_command_exe_basename(r#""C:\Program Files\Zen Browser\zen.exe" --profile foo"#),
+            Some("zen.exe".to_string())
+        );
+        assert_eq!(
+            parse_command_exe_basename(r"C:\Apps\Floorp\floorp.exe %1"),
+            Some("floorp.exe".to_string())
+        );
+        assert_eq!(parse_command_exe_basename("   "), None);
+
+        assert!(is_browser_aumid_with_extras(
+            "CustomForkBrowser.AppId",
+            &["customforkbrowser".to_string()]
+        ));
+        assert!(!is_browser_aumid_with_extras(
+            "Steam.AppId",
+            &["steam".to_string()]
+        ));
+
+        assert!(is_chromeless_youtube_watch_title(
+            "24 Hours In A Lamborghini - YouTube"
+        ));
+        assert!(is_chromeless_youtube_watch_title(
+            "Some Prank Video - YouTube - Google Chrome"
+        ));
+        assert!(!is_chromeless_youtube_watch_title("YouTube"));
+        assert!(!is_chromeless_youtube_watch_title(
+            "Subscriptions - YouTube"
+        ));
+        assert!(!is_chromeless_youtube_watch_title(
+            "GitHub - YouTube Cloner"
+        ));
     }
 
     #[test]

@@ -2,10 +2,12 @@ mod dns_check;
 mod doh_policy;
 mod hosts_manager;
 mod net_time;
+mod pe_meta;
 mod process_enforcer;
 mod steam_cef;
 mod steam_game_tracker;
 mod steam_watcher;
+mod tray_sentinel;
 mod youtube_fetch;
 mod youtube_guard;
 
@@ -20,10 +22,14 @@ use std::time::{Duration, Instant};
 use dns_check::{detect_active_dns, DnsStatus};
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
-use process_enforcer::{validate_block_exe_name, ProcessEnforcer};
+use process_enforcer::{enumerate_processes, validate_block_exe_name, ProcessEnforcer};
 use steam_cef::{
     detect_steam_install_dir, ensure_cef_debug_file, CefFileState, SteamCefWatcher,
     DEFAULT_STEAM_CEF_PORT,
+};
+use tray_sentinel::{
+    is_tray_process_running, launch_tray_in_active_session, resolve_tray_exe_path, TraySentinel,
+    TraySentinelAction, TRAY_EXE_NAME,
 };
 use youtube_guard::{YoutubeGuardEngine, YoutubeGuardSnapshot};
 use shared::challenge::ProtectedAction;
@@ -42,8 +48,10 @@ use shared::quote_challenge::{
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use shared::steam_budget::SteamWatchBudget;
-use shared::url_path::normalize_url_path;
-use shared::youtube::{YoutubeBudgetStatus, YoutubeWatchBudget};
+use shared::url_path::{is_hidden_default_url_path, normalize_url_path};
+use shared::youtube::{
+    expand_effective_blocked_domains, YoutubeBudgetStatus, YoutubeWatchBudget,
+};
 use steam_game_tracker::SteamGameTracker;
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
 
@@ -53,6 +61,32 @@ const DEFAULT_CHECK_INTERVAL_SECS: u64 = 30;
 const DEFAULT_STEAM_INTERVAL_SECS: u64 = 10;
 const DEFAULT_PROCESS_INTERVAL_SECS: u64 = 2;
 const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MB simple rotation
+const NET_CLOCK_REFRESH_SECS: u64 = 10 * 60;
+const NET_CLOCK_ANCHOR_MAX_AGE_SECS: u64 = 12 * 60 * 60;
+const CLOCK_FORWARD_TOLERANCE_SECS: u64 = 300;
+
+type NetClockAnchor = Arc<Mutex<Option<(u64, Instant)>>>;
+
+/// Computes the anti-clock-tamper timestamp used for budget resets and
+/// cooldown checks. When an internet-time anchor captured within the last 12h
+/// exists and the local clock jumps more than 5 minutes ahead of real elapsed
+/// time, returns `(projected_internet_unix, true)`.
+pub fn effective_budget_now(
+    anchor: Option<(u64, Instant)>,
+    local_unix: u64,
+    now_inst: Instant,
+) -> (u64, bool) {
+    if let Some((net_unix, anchored_at)) = anchor {
+        let elapsed = now_inst.saturating_duration_since(anchored_at).as_secs();
+        if elapsed <= NET_CLOCK_ANCHOR_MAX_AGE_SECS {
+            let projected = net_unix.saturating_add(elapsed);
+            if local_unix > projected.saturating_add(CLOCK_FORWARD_TOLERANCE_SECS) {
+                return (projected, true);
+            }
+        }
+    }
+    (local_unix, false)
+}
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PIPE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -376,6 +410,9 @@ struct GuardState {
     steam: SteamWatcher,
     steam_cef: SteamCefWatcher,
     processes: ProcessEnforcer,
+    tray_sentinel: TraySentinel,
+    net_clock_anchor: NetClockAnchor,
+    last_clock_warn_logged: Option<Instant>,
     process_interval_secs: u64,
     last_integrity_check: Option<u64>,
     check_interval_secs: u64,
@@ -471,6 +508,7 @@ impl GuardState {
             quote_history.ids.len()
         ));
 
+        let tray_exe = resolve_tray_exe_path().unwrap_or_else(|| PathBuf::from(TRAY_EXE_NAME));
         Ok(Self {
             is_service: cfg.service,
             data_dir: cfg.data_dir.clone(),
@@ -495,10 +533,37 @@ impl GuardState {
                 cfg.block_tor_installers,
                 cfg.test_block_process.clone(),
             ),
+            tray_sentinel: TraySentinel::new(cfg.service && cfg.enforce, tray_exe),
+            net_clock_anchor: Arc::new(Mutex::new(None)),
+            last_clock_warn_logged: None,
             process_interval_secs: cfg.process_interval_secs,
             last_integrity_check: None,
             check_interval_secs: cfg.check_interval_secs,
         })
+    }
+
+    fn effective_now_unix(&mut self) -> u64 {
+        let local_unix = unix_now_secs();
+        let now_inst = Instant::now();
+        let anchor = self.net_clock_anchor.lock().ok().and_then(|g| *g);
+        let (effective, jumped) = effective_budget_now(anchor, local_unix, now_inst);
+        if jumped
+            && self
+                .last_clock_warn_logged
+                .is_none_or(|t| now_inst.duration_since(t) >= Duration::from_secs(60))
+        {
+            self.last_clock_warn_logged = Some(now_inst);
+            log_line(&format!(
+                "[clock-guard] Detected system clock ahead of internet anchor (local={local_unix}, anchored={effective}); using anchored UTC for budgets/cooldowns."
+            ));
+        }
+        effective
+    }
+
+    fn update_net_clock_anchor(&self, net_unix: u64) {
+        if let Ok(mut guard) = self.net_clock_anchor.lock() {
+            *guard = Some((net_unix, Instant::now()));
+        }
     }
 
     fn mode_label(&self) -> (&'static str, bool) {
@@ -664,13 +729,15 @@ impl GuardState {
     }
 
     fn sync_hosts(&mut self, paused: bool) {
-        let empty: &[String] = &[];
-        let target_domains: &[String] = if paused {
-            empty
+        let effective = if paused {
+            Vec::new()
         } else {
-            &self.config.blocked_domains
+            expand_effective_blocked_domains(
+                &self.config.blocked_domains,
+                self.config.youtube_guard_enabled,
+            )
         };
-        match self.hosts.apply(&self.key, target_domains) {
+        match self.hosts.apply(&self.key, &effective) {
             Ok(hosts_manager::HostsSyncResult::Unchanged) => {}
             Ok(other) => log_line(&format!("[hosts] {}", other.summary())),
             Err(e) => {
@@ -704,6 +771,7 @@ impl GuardState {
 
     fn run_integrity_check(&mut self) {
         let now = unix_now_secs();
+        let budget_now = self.effective_now_unix();
         self.last_integrity_check = Some(now);
 
         match verify_or_restore_config(
@@ -736,14 +804,14 @@ impl GuardState {
             }
         }
 
-        if self.youtube_budget.refresh_window(now) {
+        if self.youtube_budget.refresh_window(budget_now) {
             log_line("[youtube-budget] 6-hour watch window expired; counter reset to 0s.");
             if let Err(e) = self.save_youtube_budget() {
                 log_error(&format!("[youtube-budget] Failed to persist window reset: {e}"));
             }
         }
 
-        if self.steam_budget.refresh_window(now) {
+        if self.steam_budget.refresh_window(budget_now) {
             log_line("[steam-budget] 6-hour gaming window or weekend pass expired; refreshed.");
             if let Err(e) = self.save_steam_budget() {
                 log_error(&format!("[steam-budget] Failed to persist window reset: {e}"));
@@ -776,6 +844,7 @@ impl GuardState {
 
     fn poll_processes(&mut self) {
         let now_unix = unix_now_secs();
+        let budget_now = self.effective_now_unix();
         let now_inst = Instant::now();
         let delta_secs = now_inst
             .duration_since(self.last_steam_game_poll)
@@ -784,7 +853,7 @@ impl GuardState {
         self.last_steam_game_poll = now_inst;
 
         let paused = self.paused_until(now_unix).is_some();
-        let steam_reset = self.steam_budget.refresh_window(now_unix);
+        let steam_reset = self.steam_budget.refresh_window(budget_now);
         if steam_reset {
             log_line("[steam-budget] 6-hour gaming window or weekend pass expired; refreshed.");
             if let Err(e) = self.save_steam_budget() {
@@ -795,11 +864,11 @@ impl GuardState {
         match self.steam_games.poll() {
             Ok(Some(active_game)) => {
                 if !paused {
-                    let was_blocking = self.steam_budget.status_at(now_unix, None).blocking_active;
-                    let changed = self.steam_budget.record_play_secs(delta_secs, now_unix);
+                    let was_blocking = self.steam_budget.status_at(budget_now, None).blocking_active;
+                    let changed = self.steam_budget.record_play_secs(delta_secs, budget_now);
                     let status = self
                         .steam_budget
-                        .status_at(now_unix, Some(active_game.game_name.clone()));
+                        .status_at(budget_now, Some(active_game.game_name.clone()));
 
                     if !was_blocking && status.blocking_active {
                         log_line(&format!(
@@ -869,10 +938,12 @@ impl GuardState {
                 ));
             }
         }
-        match self
-            .processes
-            .poll(paused, &self.config.blocked_processes)
-        {
+        match self.processes.poll(
+            paused,
+            self.config.youtube_guard_enabled,
+            &self.config.blocked_processes,
+            &self.config.allowed_processes,
+        ) {
             Ok(events) => {
                 for ev in events {
                     let path_info = ev
@@ -887,7 +958,7 @@ impl GuardState {
                         ));
                     } else if ev.dry_run {
                         log_line(&format!(
-                            "[process-guard] DRY-RUN would terminate {} (pid={}, reason={}{path_info})",
+                            "[process-guard] OBSERVE/DRY-RUN {} (pid={}, reason={}{path_info})",
                             ev.exe_name, ev.pid, ev.reason
                         ));
                     } else {
@@ -900,6 +971,32 @@ impl GuardState {
             }
             Err(e) => {
                 log_error(&format!("[process-guard] Process scan error: {e}"));
+            }
+        }
+
+        if self.tray_sentinel.enabled() {
+            let tray_running = enumerate_processes()
+                .map(|procs| is_tray_process_running(&procs))
+                .unwrap_or(true);
+            if self
+                .tray_sentinel
+                .evaluate_tick(tray_running, paused, now_inst, now_unix)
+                == TraySentinelAction::Relaunch
+            {
+                let exe = self.tray_sentinel.tray_exe().to_path_buf();
+                let res = launch_tray_in_active_session(&exe);
+                match &res {
+                    Ok(0) => log_line(
+                        "[tray-sentinel] guard-tray.exe missing, no active console user session.",
+                    ),
+                    Ok(pid) => log_line(&format!(
+                        "[tray-sentinel] Relaunched guard-tray.exe (pid={pid}) into active session."
+                    )),
+                    Err(e) => log_error(&format!(
+                        "[tray-sentinel] Failed to relaunch guard-tray.exe: {e}"
+                    )),
+                }
+                self.tray_sentinel.record_relaunch_result(res);
             }
         }
     }
@@ -922,6 +1019,7 @@ impl GuardState {
         let response = match env.request {
             Request::Status => {
                 let now = unix_now_secs();
+                let budget_now = self.effective_now_unix();
                 let paused_until = self.paused_until(now);
                 let active_sd = self
                     .active_stand_down()
@@ -950,7 +1048,13 @@ impl GuardState {
                     blocked_count: self.config.blocked_domains.len(),
                     blocked_domains: self.config.blocked_domains.clone(),
                     blocked_keywords: self.config.blocked_keywords.clone(),
-                    blocked_url_paths: self.config.blocked_url_paths.clone(),
+                    blocked_url_paths: self
+                        .config
+                        .blocked_url_paths
+                        .iter()
+                        .filter(|p| !is_hidden_default_url_path(p))
+                        .cloned()
+                        .collect(),
                     url_policy_status: self.doh.last_url_policy_status().to_string(),
                     config_hmac_valid: self.config_hmac_valid,
                     active_stand_down: active_sd,
@@ -961,6 +1065,7 @@ impl GuardState {
                     safesearch_status: self.doh.last_safesearch_status().to_string(),
                     dns_servers: self.dns.servers.clone(),
                     dns_filtering_status: self.dns.classification.clone(),
+                    dns_warnings: self.dns.warnings.clone(),
                     steam_running: steam_snap.running,
                     steam_pids: steam_snap.pids,
                     steam_policy_status: steam_snap.policy_status,
@@ -972,6 +1077,8 @@ impl GuardState {
                     process_terminations: proc_snap.terminations,
                     process_interval_secs: self.process_interval_secs,
                     last_terminated_process: proc_snap.last_terminated,
+                    heuristic_process_alerts: proc_snap.heuristic_alerts,
+                    tray_sentinel_status: self.tray_sentinel.status().to_string(),
                     last_integrity_check: self.last_integrity_check,
                     check_interval_secs: self.check_interval_secs,
                     youtube_guard_enabled: yt.enabled,
@@ -982,10 +1089,10 @@ impl GuardState {
                     youtube_guard_allowed: yt.allowed,
                     youtube_guard_errors: yt.errors,
                     youtube_recent_evals: yt.recent_evals.clone(),
-                    youtube_budget: self.youtube_budget.status_at(now),
+                    youtube_budget: self.youtube_budget.status_at(budget_now),
                     steam_budget: self
                         .steam_budget
-                        .status_at(now, self.steam_games.current_game_name()),
+                        .status_at(budget_now, self.steam_games.current_game_name()),
                 })
             }
             Request::AddDomain { domain } => match normalize_domain(&domain) {
@@ -1142,7 +1249,12 @@ impl GuardState {
                     self.sync_doh(paused);
                     Response::UrlPathAdded {
                         url_path: canonical,
-                        total_url_paths: self.config.blocked_url_paths.len(),
+                        total_url_paths: self
+                            .config
+                            .blocked_url_paths
+                            .iter()
+                            .filter(|p| !is_hidden_default_url_path(p))
+                            .count(),
                     }
                 }
                 Err(msg) => Response::Error {
@@ -1184,7 +1296,12 @@ impl GuardState {
                 self.sync_doh(paused);
                 Response::UrlPathRemoved {
                     url_path: canonical,
-                    total_url_paths: self.config.blocked_url_paths.len(),
+                    total_url_paths: self
+                        .config
+                        .blocked_url_paths
+                        .iter()
+                        .filter(|p| !is_hidden_default_url_path(p))
+                        .count(),
                 }
             }
             Request::RequestChallenge { .. } | Request::VerifyChallenge { .. } => Response::Error {
@@ -1265,6 +1382,9 @@ impl GuardState {
                     completed_quote_ids,
                 }) => {
                     self.save_quote_history();
+                    if matches!(action, ProtectedAction::QuitTray) {
+                        self.tray_sentinel.authorize_quit(unix_now_secs());
+                    }
                     log_line(&format!(
                         "[challenge] Session completed ({} quotes: {}); issuing token for {}",
                         completed_quote_ids.len(),
@@ -1420,6 +1540,8 @@ impl GuardState {
                         message: format!("failed to persist config: {e}"),
                     });
                 }
+                let paused = self.paused_until(unix_now_secs()).is_some();
+                self.sync_hosts(paused);
                 log_line(&format!(
                     "[youtube-ai] YouTube AI Guard set to enabled={enabled}."
                 ));
@@ -1429,8 +1551,9 @@ impl GuardState {
                 elapsed_secs,
                 video_id,
             } => {
-                let now = unix_now_secs();
-                let paused = self.paused_until(now).is_some();
+                let paused_now = unix_now_secs();
+                let now = self.effective_now_unix();
+                let paused = self.paused_until(paused_now).is_some();
                 let reset = self.youtube_budget.refresh_window(now);
                 if reset {
                     log_line("[youtube-budget] 6-hour watch window expired; counter reset to 0s.");
@@ -1469,7 +1592,7 @@ impl GuardState {
                 Response::YoutubeBudget(status)
             }
             Request::ActivateYoutubeOverride { video_id } => {
-                let now = unix_now_secs();
+                let now = self.effective_now_unix();
                 match self.youtube_budget.activate_override(&video_id, now) {
                     Ok(budget) => {
                         if let Err(e) = self.save_youtube_budget() {
@@ -1865,6 +1988,26 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
         log_line("  Note:            Dry-run mode — real hosts file and HKLM policies are NOT modified.");
     }
 
+    let net_anchor = Arc::clone(&initial_state.net_clock_anchor);
+    let clock_handle = thread::Builder::new()
+        .name("net-clock-anchor".to_string())
+        .spawn(move || {
+            let mut next_poll = Instant::now();
+            while !STOP_FLAG.load(Ordering::SeqCst) {
+                if Instant::now() >= next_poll {
+                    let info = net_time::current_local_clock_internet_first();
+                    if info.from_internet {
+                        if let Ok(mut guard) = net_anchor.lock() {
+                            *guard = Some((info.unix_utc, Instant::now()));
+                        }
+                    }
+                    next_poll = Instant::now() + Duration::from_secs(NET_CLOCK_REFRESH_SECS);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })
+        .ok();
+
     let state = Arc::new(Mutex::new(initial_state));
     let youtube_engine = YoutubeGuardEngine::spawn_init(
         !cfg.no_youtube_guard,
@@ -1946,7 +2089,11 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
             // Fetch internet time OUTSIDE GuardState lock.
             let clock = net_time::current_local_clock_internet_first();
             return match pipe_state.lock() {
-                Ok(mut guard) => match guard.steam_budget.activate_override(clock) {
+                Ok(mut guard) => {
+                    if clock.from_internet {
+                        guard.update_net_clock_anchor(clock.unix_utc);
+                    }
+                    match guard.steam_budget.activate_override(clock) {
                     Ok((mut budget, message)) => {
                         budget.playing_game = guard.steam_games.current_game_name();
                         if let Err(e) = guard.save_steam_budget() {
@@ -1959,7 +2106,8 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
                         code: "override_rejected".to_string(),
                         message,
                     }),
-                },
+                    }
+                }
                 Err(_) => ResponseEnvelope::new(Response::Error {
                     code: "internal_error".to_string(),
                     message: "service state lock poisoned".to_string(),
@@ -1982,6 +2130,9 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
 
     STOP_FLAG.store(true, Ordering::SeqCst);
     let _ = bg_handle.join();
+    if let Some(h) = clock_handle {
+        let _ = h.join();
+    }
 
     pipe_result
 }
@@ -2206,6 +2357,7 @@ mod tests {
             blocked_domains: vec!["example.com".to_string()],
             blocked_keywords: Vec::new(),
             blocked_processes: Vec::new(),
+            allowed_processes: Vec::new(),
             blocked_url_paths: Vec::new(),
             youtube_guard_enabled: true,
             paused_until: None,
@@ -2311,5 +2463,42 @@ mod tests {
         assert!(restored.status_at(t0 + 2400, None).blocking_active);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_tamper_forward_jump_is_clamped_to_internet_anchor() {
+        let t0 = Instant::now();
+        let net_t0 = 1_700_000_000u64;
+
+        // Normal local time within +/- 5 minutes -> uses local_unix
+        assert_eq!(
+            effective_budget_now(Some((net_t0, t0)), net_t0 + 120, t0 + Duration::from_secs(60)),
+            (net_t0 + 120, false)
+        );
+
+        // User jumps Windows clock forward 6 hours to reset budget -> clamped to anchored UTC
+        let (eff, jumped) = effective_budget_now(
+            Some((net_t0, t0)),
+            net_t0 + 21_600,
+            t0 + Duration::from_secs(60),
+        );
+        assert!(jumped);
+        assert_eq!(eff, net_t0 + 60);
+
+        // Offline (no anchor) -> graceful fallback
+        assert_eq!(
+            effective_budget_now(None, net_t0 + 21_600, t0 + Duration::from_secs(60)),
+            (net_t0 + 21_600, false)
+        );
+    }
+
+    #[test]
+    fn effective_hosts_blocks_youtube_proxies_when_guard_enabled_without_blocking_youtube() {
+        let effective = expand_effective_blocked_domains(&[], true);
+        let patched = shared::hosts::patch_hosts("127.0.0.1 localhost\r\n", &effective);
+        assert!(patched.contains("0.0.0.0 yewtu.be\r\n"));
+        assert!(patched.contains("0.0.0.0 piped.video\r\n"));
+        assert!(!patched.contains("0.0.0.0 youtube.com\r\n"));
+        assert!(!patched.contains("0.0.0.0 i.ytimg.com\r\n"));
     }
 }

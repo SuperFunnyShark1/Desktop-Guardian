@@ -10,7 +10,7 @@ use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK
 use shared::pipe::send_request;
 use shared::quote_challenge::{ChallengeStep, StepSubmission};
 use shared::schema::unix_now_secs;
-use shared::url_path::STEAM_URL_PATH_PRESET;
+use shared::url_path::{is_hidden_default_url_path, STEAM_URL_PATH_PRESET};
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeBudgetStatus};
 
 enum Command {
@@ -383,8 +383,13 @@ fn main() {
                     println!("  - {d}");
                 }
                 println!("Blocked keywords:  {}", st.blocked_keywords.len());
-                println!("Blocked URL paths: {}", st.blocked_url_paths.len());
-                for p in &st.blocked_url_paths {
+                let visible_paths: Vec<&String> = st
+                    .blocked_url_paths
+                    .iter()
+                    .filter(|p| !is_hidden_default_url_path(p))
+                    .collect();
+                println!("Blocked URL paths: {}", visible_paths.len());
+                for p in visible_paths {
                     println!("  - {p}");
                 }
                 if !st.url_policy_status.is_empty() {
@@ -405,6 +410,9 @@ fn main() {
                 }
                 if !st.dns_servers.is_empty() {
                     println!("DNS servers:       {}", st.dns_servers.join(", "));
+                }
+                for warn in &st.dns_warnings {
+                    println!("DNS warning:       {warn}");
                 }
                 if st.steam_running {
                     println!("Steam watcher:     running (pids={:?})", st.steam_pids);
@@ -483,6 +491,12 @@ fn main() {
                 }
                 if let Some(last) = &st.last_terminated_process {
                     println!("Last terminated:   {last}");
+                }
+                if !st.tray_sentinel_status.is_empty() {
+                    println!("Tray sentinel:     {}", st.tray_sentinel_status);
+                }
+                for alert in &st.heuristic_process_alerts {
+                    println!("Heuristic alert:   {alert}");
                 }
                 if let Some(ts) = st.last_integrity_check {
                     println!(
@@ -746,8 +760,13 @@ fn main() {
         }),
         Command::UrlBlockList => call_pipe(&pipe_name, Request::Status).map(|resp| match resp {
             Response::Status(st) => {
-                println!("Blocked URL paths ({}):", st.blocked_url_paths.len());
-                for p in &st.blocked_url_paths {
+                let visible_paths: Vec<&String> = st
+                    .blocked_url_paths
+                    .iter()
+                    .filter(|p| !is_hidden_default_url_path(p))
+                    .collect();
+                println!("Blocked URL paths ({}):", visible_paths.len());
+                for p in visible_paths {
                     println!("  - {p}");
                 }
                 if !st.url_policy_status.is_empty() {

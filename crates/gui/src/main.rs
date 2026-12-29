@@ -22,8 +22,8 @@ use shared::domain::{generate_tld_variants, COMMON_MIRROR_TLDS};
 use shared::ipc::{ServiceStatus, DEFAULT_PIPE_NAME};
 use shared::list_import::DEFAULT_MAX_DOMAINS;
 use shared::quote_challenge::{
-    ChallengeSessionView, ChallengeStep, MicSkipExtraQuoteMode, StepSubmission, ENABLE_DEV_SKIP,
-    SESSION_INACTIVITY_TIMEOUT_SECS,
+    ChallengeSessionView, ChallengeStep, MicSkipExtraQuoteMode, QuoteBank, StepSubmission,
+    ENABLE_DEV_SKIP, SESSION_INACTIVITY_TIMEOUT_SECS,
 };
 use shared::schema::unix_now_secs;
 use shared::speech_verify::{map_diffs_to_display_words, SpeechVerificationResult, WordDiffKind};
@@ -32,6 +32,7 @@ use stt_worker::{SttCmd, SttEvent, SttWorker};
 
 const WINDOW_TITLE: &str = "Desktop Guardian";
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\DesktopGuardianGui";
+const CHALLENGE_WINDOW_TARGET: Vec2 = Vec2::new(1340.0, 840.0);
 
 const ICON_32_RGBA: &[u8] = include_bytes!("../../../assets/tray_32.rgba");
 const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
@@ -39,6 +40,7 @@ const ICON_64_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    QuoteOfTheDay,
     AddDomain,
     BlockedSites,
     UrlPaths,
@@ -88,7 +90,7 @@ struct GuardGuiApp {
     last_status_refresh: Instant,
     banner: Option<(String, Color32)>,
     hero_texture: Option<TextureHandle>,
-    dark_titlebar_applied: bool,
+    applied_theme_mode: Option<theme::ThemeMode>,
 
     // Add Domain view
     add_input: String,
@@ -129,11 +131,18 @@ struct GuardGuiApp {
     pause_minutes: u32,
     pause_custom_text: String,
 
+    // Quote of the Day view
+    qotd_bank: Option<QuoteBank>,
+    qotd_offset: isize,
+    qotd_committed_day: Option<i64>,
+
     // Challenge view
     challenge: Option<ChallengeViewState>,
     challenge_loading: bool,
     challenge_err: Option<String>,
     show_quote_explanation: bool,
+    challenge_window_expanded: bool,
+    pre_challenge_window_size: Option<Vec2>,
     quit_tray_mode: bool,
 }
 
@@ -179,6 +188,90 @@ pub fn format_timer_state(elapsed_secs: f32, min_seconds: u64) -> (f32, u64, boo
     (progress, remaining, elapsed_secs >= min_f)
 }
 
+#[cfg(windows)]
+fn local_calendar_date() -> (u16, u16, u16) {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    (st.wYear, st.wMonth, st.wDay)
+}
+
+#[cfg(not(windows))]
+fn local_calendar_date() -> (u16, u16, u16) {
+    let days = (unix_now_secs() / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as u16, m as u16, d as u16)
+}
+
+/// Converts a proleptic Gregorian `(year, month, day)` to days since 1970-01-01.
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn format_calendar_date(year: u16, month: u16, day: u16) -> String {
+    let month_name = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Month",
+    };
+    format!("{month_name} {day}, {year}")
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+pub fn select_quote_of_the_day_index(
+    total_quotes: usize,
+    day_num: i64,
+    offset: isize,
+) -> Option<usize> {
+    if total_quotes == 0 {
+        return None;
+    }
+    if total_quotes == 1 {
+        return Some(0);
+    }
+    let mut stride = 137usize;
+    while gcd_usize(stride, total_quotes) != 1 {
+        stride += 2;
+    }
+    let effective_day = day_num.wrapping_add(offset as i64);
+    let slot = effective_day.rem_euclid(total_quotes as i64) as usize;
+    Some((slot.wrapping_mul(stride).wrapping_add(41)) % total_quotes)
+}
+
 impl GuardGuiApp {
     fn new(cc: &eframe::CreationContext<'_>, pipe_name: String, start_quit_tray: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
@@ -212,7 +305,7 @@ impl GuardGuiApp {
             last_status_refresh: Instant::now(),
             banner: None,
             hero_texture,
-            dark_titlebar_applied: false,
+            applied_theme_mode: None,
             add_input: String::new(),
             add_expand_variants: false,
             add_busy: false,
@@ -238,10 +331,15 @@ impl GuardGuiApp {
             steam_override_feedback: None,
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
+            qotd_bank: None,
+            qotd_offset: 0,
+            qotd_committed_day: None,
             challenge: None,
             challenge_loading: false,
             challenge_err: None,
             show_quote_explanation: false,
+            challenge_window_expanded: false,
+            pre_challenge_window_size: None,
             quit_tray_mode: start_quit_tray,
         };
         if start_quit_tray {
@@ -367,6 +465,9 @@ impl GuardGuiApp {
                         .challenge
                         .as_ref()
                         .is_none_or(|c| c.session.current_quote.id != session.current_quote.id);
+                    if quote_changed {
+                        self.show_quote_explanation = false;
+                    }
                     if quote_changed || matches!(session.current_step, ChallengeStep::ListenAudio { .. }) {
                         self.audio.ensure_started_for_quote(
                             &session.current_quote.id,
@@ -475,7 +576,38 @@ impl GuardGuiApp {
         }
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui, mode: theme::ThemeMode) {
+        let (brand_col, muted_col, active_fill, active_border, active_bar, active_text, inactive_text) =
+            match mode {
+                theme::ThemeMode::QotdLight => (
+                    theme::QOTD_INK,
+                    theme::QOTD_MUTED,
+                    theme::QOTD_CARD,
+                    theme::QOTD_BORDER,
+                    theme::QOTD_GOLD,
+                    theme::QOTD_GOLD_DEEP,
+                    theme::QOTD_INK,
+                ),
+                theme::ThemeMode::ChallengeObsidian => (
+                    theme::CH_TEXT,
+                    theme::CH_MUTED,
+                    theme::CH_SURFACE,
+                    theme::CH_BORDER_STRONG,
+                    theme::CH_EMBER,
+                    theme::CH_EMBER,
+                    theme::CH_TEXT,
+                ),
+                theme::ThemeMode::DefaultDark => (
+                    theme::TEXT_PRIMARY,
+                    theme::TEXT_MUTED,
+                    theme::SURFACE_ELEV,
+                    theme::BORDER_SUBTLE,
+                    theme::ACCENT_BLUE,
+                    theme::ACCENT_LIGHT,
+                    theme::TEXT_PRIMARY,
+                ),
+            };
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if let Some(tex) = &self.hero_texture {
@@ -485,11 +617,11 @@ impl GuardGuiApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(
                     RichText::new("Desktop Guardian")
-                        .color(theme::TEXT_PRIMARY)
+                        .color(brand_col)
                         .size(13.5)
                         .strong(),
                 );
-                ui.label(RichText::new("v0.1.0").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(RichText::new("v1.0").color(muted_col).size(10.5));
             });
         });
         ui.add_space(12.0);
@@ -498,6 +630,7 @@ impl GuardGuiApp {
 
         let items = [
             (Page::Overview, "Overview"),
+            (Page::QuoteOfTheDay, "Quote of the Day"),
             (Page::AddDomain, "Add Domain"),
             (Page::BlockedSites, "Blocked Sites"),
             (Page::UrlPaths, "URL Paths"),
@@ -516,20 +649,20 @@ impl GuardGuiApp {
                         .as_ref()
                         .is_some_and(|c| c.return_page == target));
             let fill = if active {
-                theme::SURFACE_ELEV
+                active_fill
             } else {
                 Color32::TRANSPARENT
             };
             let text_color = if active {
-                theme::ACCENT_LIGHT
+                active_text
             } else {
-                theme::TEXT_PRIMARY
+                inactive_text
             };
 
             let resp = egui::Frame::new()
                 .fill(fill)
                 .stroke(if active {
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                    Stroke::new(1.0_f32, active_border)
                 } else {
                     Stroke::NONE
                 })
@@ -542,7 +675,7 @@ impl GuardGuiApp {
                             let (bar, _) =
                                 ui.allocate_exact_size(Vec2::new(3.0, 14.0), egui::Sense::hover());
                             ui.painter()
-                                .rect_filled(bar, CornerRadius::same(2), theme::ACCENT_BLUE);
+                                .rect_filled(bar, CornerRadius::same(2), active_bar);
                         }
                         ui.label(RichText::new(label).color(text_color).size(13.0).strong());
                     });
@@ -551,7 +684,9 @@ impl GuardGuiApp {
                 .interact(egui::Sense::click());
 
             if resp.clicked() {
-                if self.page == Page::Challenge && target != Page::Challenge {
+                if self.page != target
+                    && (self.page == Page::Challenge || self.page == Page::QuoteOfTheDay)
+                {
                     // Preserve active challenge progress across tab switches (only stop active playback).
                     self.audio.stop_playback_only();
                 }
@@ -571,25 +706,30 @@ impl GuardGuiApp {
                 .saturating_sub(ch.last_progress_at.elapsed().as_secs());
             let active = self.page == Page::Challenge;
             let label = format!("Active Challenge ({}:{:02})", rem_secs / 60, rem_secs % 60);
+            let badge_col = match mode {
+                theme::ThemeMode::QotdLight => theme::QOTD_GOLD_DEEP,
+                theme::ThemeMode::ChallengeObsidian => theme::CH_EMBER,
+                theme::ThemeMode::DefaultDark => theme::STATUS_AMBER,
+            };
             let resp = egui::Frame::new()
                 .fill(if active {
-                    theme::SURFACE_ELEV
+                    active_fill
                 } else {
                     Color32::from_rgba_unmultiplied(
-                        theme::STATUS_AMBER.r(),
-                        theme::STATUS_AMBER.g(),
-                        theme::STATUS_AMBER.b(),
+                        badge_col.r(),
+                        badge_col.g(),
+                        badge_col.b(),
                         28,
                     )
                 })
-                .stroke(Stroke::new(1.0_f32, theme::STATUS_AMBER))
+                .stroke(Stroke::new(1.0_f32, badge_col))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
                         RichText::new(label)
-                            .color(theme::STATUS_AMBER)
+                            .color(badge_col)
                             .size(12.0)
                             .strong(),
                     );
@@ -597,6 +737,9 @@ impl GuardGuiApp {
                 .response
                 .interact(egui::Sense::click());
             if resp.clicked() {
+                if self.page == Page::QuoteOfTheDay {
+                    self.audio.stop_playback_only();
+                }
                 self.page = Page::Challenge;
             }
             if resp.hovered() {
@@ -606,19 +749,263 @@ impl GuardGuiApp {
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(4.0);
+            let pill = |ui: &mut egui::Ui, label: &str, color: Color32| {
+                if mode == theme::ThemeMode::QotdLight {
+                    theme::qotd_pill(ui, label, color);
+                } else {
+                    theme::status_pill(ui, label, color);
+                }
+            };
             if let Some(st) = &self.status {
                 let (label, color) = if st.paused {
                     ("PAUSED", theme::STATUS_AMBER)
+                } else if mode == theme::ThemeMode::QotdLight {
+                    ("ACTIVE", theme::QOTD_HOPE_GREEN)
                 } else {
                     ("ACTIVE", theme::STATUS_GREEN)
                 };
-                theme::status_pill(ui, label, color);
+                pill(ui, label, color);
             } else if self.status_error.is_some() {
-                theme::status_pill(ui, "OFFLINE", theme::STATUS_RED);
+                pill(ui, "OFFLINE", theme::STATUS_RED);
             }
             ui.add_space(4.0);
             ui.separator();
         });
+    }
+
+    fn draw_quote_of_the_day(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if self.qotd_bank.is_none() {
+            self.qotd_bank = Some(QuoteBank::embedded());
+        }
+        let (year, month, day) = local_calendar_date();
+        let day_num = days_from_civil(year as i64, month as u32, day as u32);
+        let q = {
+            let bank = self.qotd_bank.as_ref().unwrap();
+            let Some(idx) = select_quote_of_the_day_index(bank.quotes.len(), day_num, self.qotd_offset)
+            else {
+                ui.label(RichText::new("No quotes available.").color(theme::QOTD_MUTED));
+                return;
+            };
+            bank.quotes[idx].clone()
+        };
+
+        let mut audio_state = self.audio.state();
+        if matches!(audio_state, AudioState::Playing { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        let day_slot = day_num.wrapping_add(self.qotd_offset as i64);
+        let art_session = format!("qotd-{day_slot}");
+        let active_art = self
+            .artwork_gallery
+            .get_or_load(ctx, &art_session, 0, q.category)
+            .map(|art| (art.texture.id(), art.width, art.height, art.entry.clone()));
+
+        // Radiant dawn header
+        ui.label(
+            RichText::new("A NEW DAY  •  HOPE  •  POWER  •  PERSEVERANCE")
+                .size(11.0)
+                .strong()
+                .color(theme::QOTD_GOLD_DEEP),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Quote of the Day")
+                    .size(24.0)
+                    .strong()
+                    .color(theme::QOTD_INK),
+            );
+            if self.qotd_offset == 0 {
+                theme::qotd_pill(
+                    ui,
+                    &format_calendar_date(year, month, day),
+                    theme::QOTD_HOPE_GREEN,
+                );
+            } else {
+                theme::qotd_pill(ui, "Browsing Collection", theme::QOTD_GOLD_DEEP);
+            }
+            theme::qotd_pill(ui, q.category.display_name(), theme::QOTD_GOLD_DEEP);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.qotd_offset != 0
+                    && theme::qotd_primary_button(ui, "Back to Today", true).clicked()
+                {
+                    self.audio.stop_playback_only();
+                    self.qotd_offset = 0;
+                }
+                if theme::qotd_secondary_button(ui, "Next \u{203A}").clicked() {
+                    self.audio.stop_playback_only();
+                    self.qotd_offset = self.qotd_offset.saturating_add(1);
+                }
+                if theme::qotd_secondary_button(ui, "\u{2039} Previous").clicked() {
+                    self.audio.stop_playback_only();
+                    self.qotd_offset = self.qotd_offset.saturating_sub(1);
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let serif_quote_font = FontId::new(20.5, theme::quote_serif_family());
+        let serif_italic_font = FontId::new(13.5, theme::quote_serif_italic_family());
+        let is_playing_this = matches!(
+            &audio_state,
+            AudioState::Playing { quote_id } if quote_id == &q.id
+        );
+        let committed_today = self.qotd_offset == 0 && self.qotd_committed_day == Some(day_num);
+
+        let mut draw_quote_column = |ui: &mut egui::Ui| {
+            theme::qotd_card_frame()
+                .inner_margin(egui::Margin::same(22))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        let (stripe, _) = ui.allocate_exact_size(
+                            Vec2::new(4.0, 72.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            stripe,
+                            CornerRadius::same(2),
+                            theme::QOTD_SUNBEAM,
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("\"{}\"", q.text))
+                                        .font(serif_quote_font.clone())
+                                        .color(theme::QOTD_INK),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "— {}  |  {}  |  {}  ({})",
+                                        q.author, q.work, q.reference, q.translation
+                                    ))
+                                    .font(serif_italic_font.clone())
+                                    .color(theme::QOTD_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let btn_label = if is_playing_this {
+                            "Replay Audio"
+                        } else {
+                            "Listen (James)"
+                        };
+                        if theme::qotd_primary_button(ui, btn_label, true).clicked() {
+                            self.audio.play_quote(&q.id, &q.audio_file, None);
+                            audio_state = self.audio.state();
+                        }
+                        if self.qotd_offset == 0
+                            && theme::qotd_resolve_button(ui, committed_today).clicked()
+                        {
+                            self.qotd_committed_day = if committed_today {
+                                None
+                            } else {
+                                Some(day_num)
+                            };
+                        }
+                        match &audio_state {
+                            AudioState::Playing { quote_id } if quote_id == &q.id => {
+                                theme::qotd_pill(ui, "PLAYING AUDIO", theme::QOTD_HOPE_GREEN);
+                            }
+                            AudioState::Fallback { quote_id, reason } if quote_id == &q.id => {
+                                theme::chip(ui, reason, theme::QOTD_GOLD_DEEP);
+                            }
+                            _ => {}
+                        }
+                    });
+                    if committed_today {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "Carried into today — walk forward with clarity and perseverance.",
+                            )
+                            .color(theme::QOTD_HOPE_GREEN)
+                            .size(12.5)
+                            .strong(),
+                        );
+                    }
+                });
+
+            if !q.explanation.trim().is_empty() {
+                ui.add_space(12.0);
+                theme::qotd_warm_card_frame()
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("FOR A NEW DAY  •  REFLECTION")
+                                .color(theme::QOTD_GOLD_DEEP)
+                                .size(11.5)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&q.explanation)
+                                    .font(FontId::new(14.5, theme::quote_serif_family()))
+                                    .color(theme::QOTD_INK),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+        };
+
+        let avail_w = ui.available_width();
+        if let Some(art) = &active_art {
+            if avail_w >= 840.0 {
+                let gap = 16.0_f32;
+                let right_w = ((avail_w - gap) * 0.45).clamp(340.0, 540.0);
+                let left_w = (avail_w - gap - right_w).max(380.0);
+                let art_max_w = (right_w - 30.0).max(240.0);
+                let art_max_h = (ctx.screen_rect().height() - 220.0).clamp(340.0, 540.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.set_max_width(left_w);
+                            draw_quote_column(ui);
+                        },
+                    );
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(right_w);
+                            ui.set_max_width(right_w);
+                            render_artwork_card(
+                                ui,
+                                art,
+                                art_max_w,
+                                art_max_h,
+                                theme::ThemeMode::QotdLight,
+                            );
+                        },
+                    );
+                });
+            } else {
+                draw_quote_column(ui);
+                ui.add_space(12.0);
+                let art_max_w = (avail_w - 30.0).clamp(240.0, 620.0);
+                render_artwork_card(ui, art, art_max_w, 380.0, theme::ThemeMode::QotdLight);
+            }
+        } else {
+            draw_quote_column(ui);
+        }
     }
 
     fn draw_overview(&mut self, ui: &mut egui::Ui) {
@@ -805,21 +1192,24 @@ impl GuardGuiApp {
             );
             let dns_ok = st.dns_filtering_status.contains("CleanBrowsing");
             let dns_mixed = st.dns_filtering_status.contains("Mixed");
+            let dns_warn = !st.dns_warnings.is_empty();
             theme::stat_card(
                 ui,
                 card_w,
                 "DNS Resolver",
-                if dns_ok {
+                if dns_warn {
+                    "Warning"
+                } else if dns_ok {
                     "Filtered"
                 } else if dns_mixed {
                     "Mixed"
                 } else {
                     "Unfiltered"
                 },
-                if dns_ok {
-                    theme::STATUS_GREEN
-                } else if dns_mixed {
+                if dns_warn || dns_mixed {
                     theme::STATUS_AMBER
+                } else if dns_ok {
+                    theme::STATUS_GREEN
                 } else {
                     theme::TEXT_MUTED
                 },
@@ -953,6 +1343,30 @@ impl GuardGuiApp {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(format!("Last blocked process: {last_killed}"))
+                        .color(theme::STATUS_AMBER)
+                        .size(11.5),
+                );
+            }
+            if !st.tray_sentinel_status.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Tray sentinel: {}", st.tray_sentinel_status))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+            }
+            for warn in &st.dns_warnings {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("DNS / Tunnel warning: {warn}"))
+                        .color(theme::STATUS_AMBER)
+                        .size(11.5),
+                );
+            }
+            for alert in &st.heuristic_process_alerts {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Process observation alert: {alert}"))
                         .color(theme::STATUS_AMBER)
                         .size(11.5),
                 );
@@ -1296,7 +1710,7 @@ impl GuardGuiApp {
         ui.label(RichText::new("Blocked URL Paths").size(20.0).strong());
         ui.label(
             RichText::new(
-                "Blocks specific host/path URLs via browser URLBlocklist / Firefox WebsiteFilter policies (keeping the rest of the host reachable, e.g. store.steampowered.com/app/...). Steam foreground pages navigate back safely without killing Steam. Adding is immediate; removing requires the challenge.",
+                "Blocks specific host/path URLs via browser URLBlocklist / Firefox WebsiteFilter policies (keeping the rest of the host reachable). Adding is immediate; removing requires a 5-quote challenge.",
             )
             .color(theme::TEXT_MUTED)
             .size(12.0),
@@ -1307,8 +1721,8 @@ impl GuardGuiApp {
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.url_path_input)
-                        .hint_text("e.g., store.steampowered.com/adultonly")
-                        .desired_width((ui.available_width() - 280.0).max(150.0)),
+                        .hint_text("e.g., example.com/section")
+                        .desired_width((ui.available_width() - 130.0).max(160.0)),
                 );
                 let can_add = !self.url_path_busy && !self.url_path_input.trim().is_empty();
                 if theme::accent_button(
@@ -1326,16 +1740,6 @@ impl GuardGuiApp {
                     self.worker.send(WorkerCmd::AddUrlPath {
                         url_path: self.url_path_input.clone(),
                     });
-                }
-                if ui
-                    .add_enabled(
-                        !self.url_path_busy,
-                        egui::Button::new("Add Steam Preset").min_size(Vec2::new(130.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    self.url_path_busy = true;
-                    self.worker.send(WorkerCmd::AddSteamUrlPreset);
                 }
             });
             if let Some((msg, color)) = &self.url_path_feedback {
@@ -1368,17 +1772,23 @@ impl GuardGuiApp {
 
         ui.add_space(10.0);
 
-        let paths = self
+        let paths: Vec<String> = self
             .status
             .as_ref()
-            .map(|s| s.blocked_url_paths.clone())
+            .map(|s| {
+                s.blocked_url_paths
+                    .iter()
+                    .filter(|p| !shared::url_path::is_hidden_default_url_path(p))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         if paths.is_empty() {
             theme::card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("No URL-path blocks configured. Click 'Add Steam Preset' to block Adult Only & Store Preferences.")
+                    RichText::new("No custom URL-path blocks configured.")
                         .color(theme::TEXT_MUTED),
                 );
             });
@@ -2186,27 +2596,27 @@ impl GuardGuiApp {
 
     fn draw_challenge(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         if self.challenge_loading {
-            theme::card_frame().show(ui, |ui| {
+            theme::challenge_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Preparing multi-quote challenge session from service...")
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::CH_MUTED),
                 );
             });
             return;
         }
 
         if let Some(err) = self.challenge_err.clone() {
-            theme::card_frame().show(ui, |ui| {
+            theme::challenge_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Could not start challenge")
-                        .color(theme::STATUS_RED)
+                        .color(theme::CH_CRIMSON)
                         .strong(),
                 );
-                ui.add(egui::Label::new(RichText::new(err).color(theme::TEXT_PRIMARY)).wrap());
+                ui.add(egui::Label::new(RichText::new(err).color(theme::CH_TEXT)).wrap());
                 ui.add_space(8.0);
-                if theme::accent_button(ui, "Back to Overview", true).clicked() {
+                if theme::challenge_button(ui, "Back to Overview", true).clicked() {
                     self.challenge_err = None;
                     self.page = Page::Overview;
                 }
@@ -2214,9 +2624,27 @@ impl GuardGuiApp {
             return;
         }
 
-        let Some(ch) = self.challenge.as_mut() else {
-            self.page = Page::Overview;
-            return;
+        let active_art = {
+            let Some(ch_ref) = self.challenge.as_ref() else {
+                self.page = Page::Overview;
+                return;
+            };
+            self.artwork_gallery
+                .get_or_load(
+                    ctx,
+                    &ch_ref.session.session_id,
+                    ch_ref.session.current_quote_index,
+                    ch_ref.session.current_quote.category,
+                )
+                .map(|art| (art.texture.id(), art.width, art.height, art.entry.clone()))
+        };
+
+        let mut ch = match self.challenge.take() {
+            Some(c) => c,
+            None => {
+                self.page = Page::Overview;
+                return;
+            }
         };
 
         // Anti-copy-paste input defense: drop pasted/copied/cut events, blocked
@@ -2233,6 +2661,43 @@ impl GuardGuiApp {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
+        let mut submit_payload: Option<StepSubmission> = None;
+        let mut cancel = false;
+
+        // Solemn obsidian reckoning banner: consequences, remember, think, do not give up, know what you are doing
+        theme::challenge_reckoning_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("STOP. THINK. KNOW WHAT YOU ARE DOING.")
+                            .size(11.5)
+                            .strong()
+                            .color(theme::CH_CRIMSON),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Requested action: {}. Remember why you set this boundary. Weigh the consequences — do not give up.",
+                                session.action.description()
+                            ))
+                            .size(12.5)
+                            .color(theme::CH_TEXT),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::challenge_keep_guard_button(ui, "Step Back & Keep Protection")
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+
         // Top progress header
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -2243,29 +2708,28 @@ impl GuardGuiApp {
                 ))
                 .size(22.0)
                 .strong()
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::CH_TEXT),
             );
-            theme::status_pill(ui, q.category.display_name(), theme::ACCENT_LIGHT);
+            theme::status_pill(ui, q.category.display_name(), theme::CH_EMBER);
             theme::chip(
                 ui,
                 &format!("{} words ({:?})", q.word_count, q.length_tier),
-                theme::TEXT_MUTED,
+                theme::CH_MUTED,
             );
             if session.pause_bumped_to_five {
-                theme::chip(ui, "4 -> 5 Short-Quote Rule", theme::STATUS_AMBER);
+                theme::chip(ui, "4 -> 5 Short-Quote Rule", theme::CH_EMBER);
             }
             if session.mic_skip_penalty_applied {
-                theme::chip(ui, "Mic Skip: +1 Quote Added", theme::STATUS_AMBER);
+                theme::chip(ui, "Mic Skip: +1 Quote Added", theme::CH_EMBER);
             }
         });
         ui.add(
             egui::Label::new(
                 RichText::new(format!(
-                    "Action: {}  •  Total session words: {}  •  Copy, paste, cut, and drag-drop are disabled.",
-                    session.action.description(),
+                    "Total session words: {}  •  Copy, paste, cut, and drag-drop are disabled.",
                     session.total_words
                 ))
-                .color(theme::TEXT_MUTED)
+                .color(theme::CH_MUTED)
                 .size(12.0),
             )
             .wrap(),
@@ -2279,23 +2743,26 @@ impl GuardGuiApp {
         };
         ui.add(
             egui::ProgressBar::new(overall_frac)
-                .fill(theme::ACCENT_BLUE)
-                .text(format!(
-                    "Session progress: step {} / {}",
-                    session.current_step_index + 1,
-                    session.total_steps
-                )),
+                .fill(theme::CH_EMBER)
+                .text(
+                    RichText::new(format!(
+                        "Session progress: step {} / {}",
+                        session.current_step_index + 1,
+                        session.total_steps
+                    ))
+                    .color(Color32::WHITE),
+                ),
         );
         ui.add_space(10.0);
 
         if let Some(notice) = &session.notice {
-            theme::chip(ui, notice, theme::ACCENT_LIGHT);
+            theme::chip(ui, notice, theme::CH_EMBER);
             ui.add_space(8.0);
         }
 
         // Audio bar (always available inside every quote step, disabled while recording)
         let is_recording = matches!(self.stt_state, UiSttState::Recording { .. });
-        theme::card_frame()
+        theme::challenge_card_frame()
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -2308,7 +2775,7 @@ impl GuardGuiApp {
                     } else {
                         "Play / Replay Audio"
                     };
-                    if theme::accent_button(ui, btn_label, !is_recording).clicked() {
+                    if theme::challenge_button(ui, btn_label, !is_recording).clicked() {
                         self.audio.play_quote(
                             &q.id,
                             &q.audio_file,
@@ -2323,20 +2790,20 @@ impl GuardGuiApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new("Playback finished — click Replay anytime.")
-                                        .color(theme::TEXT_MUTED)
+                                        .color(theme::CH_MUTED)
                                         .size(12.0),
                                 )
                                 .wrap(),
                             );
                         }
                         AudioState::Fallback { reason, .. } => {
-                            theme::chip(ui, reason, theme::STATUS_AMBER);
+                            theme::chip(ui, reason, theme::CH_EMBER);
                         }
                         AudioState::Idle => {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new("Voice: James (Supertonic 3, Ogg Vorbis 44.1 kHz)")
-                                        .color(theme::TEXT_MUTED)
+                                        .color(theme::CH_MUTED)
                                         .size(12.0),
                                 )
                                 .wrap(),
@@ -2347,9 +2814,6 @@ impl GuardGuiApp {
             });
 
         ui.add_space(10.0);
-
-        let mut submit_payload: Option<StepSubmission> = None;
-        let mut cancel = false;
 
         // Author + Quote serious serif card
         let serif_quote_font = FontId::new(19.5, theme::quote_serif_family());
@@ -2367,14 +2831,14 @@ impl GuardGuiApp {
                 "Show Explanation \u{25BE}"
             };
             if ui
-                .button(RichText::new(label).color(theme::ACCENT_LIGHT).size(12.0))
+                .button(RichText::new(label).color(theme::CH_EMBER).size(12.0))
                 .clicked()
             {
                 *shown = !*shown;
             }
             if *shown {
                 ui.add_space(4.0);
-                theme::card_frame()
+                theme::challenge_card_frame()
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2382,7 +2846,7 @@ impl GuardGuiApp {
                             egui::Label::new(
                                 RichText::new(explanation)
                                     .font(FontId::new(13.5, theme::quote_serif_family()))
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::CH_TEXT),
                             )
                             .selectable(false)
                             .wrap(),
@@ -2391,134 +2855,83 @@ impl GuardGuiApp {
             }
         };
 
-        match &session.current_step {
-            ChallengeStep::ListenAudio { .. } => {
-                theme::subtle_card_frame()
-                    .inner_margin(egui::Margin::same(20))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Listen & Reflect")
-                                .color(theme::ACCENT_LIGHT)
-                                .size(13.0)
-                                .strong(),
-                        );
-                        ui.add_space(10.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("\"{}\"", q.text))
-                                    .font(serif_quote_font.clone())
-                                    .color(theme::QUOTE_IVORY),
-                            )
-                            .selectable(false)
-                            .wrap(),
-                        );
-                        ui.add_space(12.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "— {}  |  {}  |  {}  ({})",
-                                    q.author, q.work, q.reference, q.translation
-                                ))
-                                .font(serif_italic_font.clone())
-                                .color(theme::TEXT_MUTED),
-                            )
-                            .selectable(false)
-                            .wrap(),
-                        );
-                        explanation_toggle(ui, &q.explanation, &mut self.show_quote_explanation);
-                    });
-
-                if let Some(art) = self.artwork_gallery.get_or_load(
-                    ctx,
-                    &session.session_id,
-                    session.current_quote_index,
-                    q.category,
-                ) {
-                    ui.add_space(10.0);
-                    theme::card_frame()
-                        .inner_margin(egui::Margin::same(14))
+        let draw_step_column = |ui: &mut egui::Ui| {
+            match &session.current_step {
+                ChallengeStep::ListenAudio { .. } => {
+                    theme::challenge_deep_frame()
+                        .inner_margin(egui::Margin::same(20))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            let max_h = 230.0_f32;
-                            let max_w = ui.available_width().clamp(160.0, 520.0);
-                            let nat_w = art.width.max(1) as f32;
-                            let nat_h = art.height.max(1) as f32;
-                            let scale = (max_w / nat_w).min(max_h / nat_h);
-                            let display_size = Vec2::new(nat_w * scale, nat_h * scale);
-
-                            ui.vertical_centered(|ui| {
-                                ui.add(
-                                    egui::Image::new((art.texture.id(), display_size))
-                                        .corner_radius(CornerRadius::same(6)),
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} — {} ({})",
-                                            art.entry.title, art.entry.artist, art.entry.year
-                                        ))
-                                        .color(theme::TEXT_PRIMARY)
-                                        .size(12.0)
-                                        .strong(),
-                                    )
-                                    .selectable(false)
-                                    .wrap(),
-                                );
-                                if !art.entry.significance.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&art.entry.significance)
-                                                .font(FontId::new(12.5, theme::quote_serif_italic_family()))
-                                                .color(theme::TEXT_MUTED),
-                                        )
-                                        .selectable(false)
-                                        .wrap(),
-                                    );
-                                }
-                            });
+                            ui.label(
+                                RichText::new("Listen & Remember")
+                                    .color(theme::CH_EMBER)
+                                    .size(13.0)
+                                    .strong(),
+                            );
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("\"{}\"", q.text))
+                                        .font(serif_quote_font.clone())
+                                        .color(theme::QUOTE_IVORY),
+                                )
+                                .selectable(false)
+                                .wrap(),
+                            );
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "— {}  |  {}  |  {}  ({})",
+                                        q.author, q.work, q.reference, q.translation
+                                    ))
+                                    .font(serif_italic_font.clone())
+                                    .color(theme::CH_MUTED),
+                                )
+                                .selectable(false)
+                                .wrap(),
+                            );
+                            explanation_toggle(ui, &q.explanation, &mut self.show_quote_explanation);
                         });
-                }
 
-                ui.add_space(14.0);
-                ui.horizontal_wrapped(|ui| {
-                    if theme::accent_button(
-                        ui,
-                        if ch.submitting {
-                            "Starting..."
-                        } else {
-                            "I Have Listened — Begin Typing (3 Parts)"
-                        },
-                        !ch.submitting,
-                    )
-                    .clicked()
-                    {
-                        submit_payload = Some(StepSubmission::AudioListened);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            }
+                    ui.add_space(14.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::challenge_button(
+                            ui,
+                            if ch.submitting {
+                                "Starting..."
+                            } else {
+                                "I Have Listened — Begin Typing (3 Parts)"
+                            },
+                            !ch.submitting,
+                        )
+                        .clicked()
+                        {
+                            submit_payload = Some(StepSubmission::AudioListened);
+                        }
+                        if theme::challenge_keep_guard_button(ui, "Keep Guard (Cancel)").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
             ChallengeStep::TypeSegment {
                 segment_index,
                 total_segments,
                 expected_text,
                 ..
             } => {
-                theme::subtle_card_frame()
+                theme::challenge_deep_frame()
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Type Segment {} of {}",
+                                    "Type Segment {} of {} — Weigh Every Word",
                                     segment_index + 1,
                                     total_segments
                                 ))
-                                .color(theme::ACCENT_LIGHT)
+                                .color(theme::CH_EMBER)
                                 .size(13.0)
                                 .strong(),
                             );
@@ -2526,7 +2939,7 @@ impl GuardGuiApp {
                                 egui::Label::new(
                                     RichText::new(format!("— {} ({})", q.author, q.reference))
                                         .font(serif_italic_font.clone())
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::CH_MUTED),
                                 )
                                 .selectable(false)
                                 .wrap(),
@@ -2572,7 +2985,7 @@ impl GuardGuiApp {
                         RichText::new(
                             "Type the exact segment above (whitespace/quotes normalized, small typo tolerance active, skipped words rejected):",
                         )
-                        .color(theme::TEXT_MUTED)
+                        .color(theme::CH_MUTED)
                         .size(12.0),
                     )
                     .wrap(),
@@ -2591,7 +3004,7 @@ impl GuardGuiApp {
 
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::accent_button(
+                    if theme::challenge_button(
                         ui,
                         if ch.submitting { "Checking..." } else { "Confirm" },
                         !ch.submitting && !ch.input.trim().is_empty(),
@@ -2602,7 +3015,7 @@ impl GuardGuiApp {
                             text: ch.input.clone(),
                         });
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::challenge_keep_guard_button(ui, "Keep Guard (Cancel)").clicked() {
                         cancel = true;
                     }
                 });
@@ -2614,13 +3027,13 @@ impl GuardGuiApp {
                     ctx.request_repaint_after(Duration::from_millis(150));
                 }
 
-                theme::subtle_card_frame()
+                theme::challenge_deep_frame()
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
-                            RichText::new("Pause & Reflect")
-                                .color(theme::STATUS_GREEN)
+                            RichText::new("Pause & Think")
+                                .color(theme::CH_EMBER)
                                 .size(14.0)
                                 .strong(),
                         );
@@ -2638,14 +3051,14 @@ impl GuardGuiApp {
                         let timer_text = if ready {
                             format!("Confirmation pause complete ({seconds}s). You may continue.")
                         } else {
-                            format!("Please reflect before continuing: {remaining}s remaining...")
+                            format!("Think before continuing: {remaining}s remaining...")
                         };
                         ui.add(
                             egui::ProgressBar::new(progress)
                                 .fill(if ready {
                                     theme::STATUS_GREEN
                                 } else {
-                                    theme::ACCENT_BLUE
+                                    theme::CH_EMBER
                                 })
                                 .text(RichText::new(timer_text).color(Color32::WHITE).size(12.5)),
                         );
@@ -2653,7 +3066,7 @@ impl GuardGuiApp {
 
                 ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::accent_button(
+                    if theme::challenge_button(
                         ui,
                         if ch.submitting {
                             "Continuing..."
@@ -2668,7 +3081,7 @@ impl GuardGuiApp {
                     {
                         submit_payload = Some(StepSubmission::CooldownComplete);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::challenge_keep_guard_button(ui, "Keep Guard (Cancel)").clicked() {
                         cancel = true;
                     }
                 });
@@ -2691,20 +3104,20 @@ impl GuardGuiApp {
                     }
                 }
 
-                theme::subtle_card_frame()
+                theme::challenge_deep_frame()
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Read Aloud (Offline Microphone Verification)")
-                                    .color(theme::ACCENT_LIGHT)
+                                RichText::new("Read Aloud — Mean Every Word")
+                                    .color(theme::CH_EMBER)
                                     .size(14.0)
                                     .strong(),
                             );
                             match &self.stt_state {
                                 UiSttState::Loading => {
-                                    theme::status_pill(ui, "LOADING MODEL...", theme::ACCENT_LIGHT);
+                                    theme::status_pill(ui, "LOADING MODEL...", theme::CH_EMBER);
                                 }
                                 UiSttState::Ready => {
                                     theme::status_pill(ui, "MIC READY", theme::STATUS_GREEN);
@@ -2713,10 +3126,10 @@ impl GuardGuiApp {
                                     theme::status_pill(ui, "LISTENING...", theme::STATUS_RED);
                                 }
                                 UiSttState::Transcribing => {
-                                    theme::status_pill(ui, "TRANSCRIBING...", theme::ACCENT_LIGHT);
+                                    theme::status_pill(ui, "TRANSCRIBING...", theme::CH_EMBER);
                                 }
                                 UiSttState::Unavailable(_) => {
-                                    theme::status_pill(ui, "MIC / MODEL UNAVAILABLE", theme::STATUS_AMBER);
+                                    theme::status_pill(ui, "MIC / MODEL UNAVAILABLE", theme::CH_EMBER);
                                 }
                                 UiSttState::Idle => {}
                             }
@@ -2773,7 +3186,7 @@ impl GuardGuiApp {
                             egui::Label::new(
                                 RichText::new(format!("— {}  |  {}", q.author, q.reference))
                                     .font(serif_italic_font.clone())
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::CH_MUTED),
                             )
                             .selectable(false)
                             .wrap(),
@@ -2818,7 +3231,7 @@ impl GuardGuiApp {
                                     .fill(if rms > 0.12 {
                                         theme::STATUS_GREEN
                                     } else {
-                                        theme::STATUS_AMBER
+                                        theme::CH_EMBER
                                     })
                                     .text(format!(
                                         "Mic level  •  {:02}:{:02} / {:02}:{:02}",
@@ -2831,7 +3244,7 @@ impl GuardGuiApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("James audio replay is disabled while recording.")
-                                    .color(theme::TEXT_MUTED)
+                                    .color(theme::CH_MUTED)
                                     .size(11.5),
                             );
                         }
@@ -2844,7 +3257,7 @@ impl GuardGuiApp {
                                         "Moonshine v2 EN + Silero VAD v5 loaded locally in {:.1}s",
                                         load_ms as f32 / 1000.0
                                     ))
-                                    .color(theme::TEXT_MUTED)
+                                    .color(theme::CH_MUTED)
                                     .size(11.0),
                                 );
                             }
@@ -2852,11 +3265,11 @@ impl GuardGuiApp {
 
                         if let UiSttState::Unavailable(reason) = &self.stt_state {
                             ui.add_space(10.0);
-                            theme::chip(ui, reason, theme::STATUS_AMBER);
+                            theme::chip(ui, reason, theme::CH_EMBER);
                         }
                         if let Some(err) = &self.stt_last_error {
                             ui.add_space(8.0);
-                            theme::chip(ui, err, theme::STATUS_RED);
+                            theme::chip(ui, err, theme::CH_CRIMSON);
                         }
 
                         // Failure feedback (transcript + score + color legend)
@@ -2876,14 +3289,14 @@ impl GuardGuiApp {
                                         res.matched_words,
                                         res.total_words
                                     ),
-                                    theme::STATUS_RED,
+                                    theme::CH_CRIMSON,
                                 );
                                 if !res.transcript.is_empty() {
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!("Heard: \"{}\"", res.transcript))
-                                                .color(theme::TEXT_MUTED)
+                                                .color(theme::CH_MUTED)
                                                 .size(12.0),
                                         )
                                         .wrap(),
@@ -2913,7 +3326,7 @@ impl GuardGuiApp {
                         ui.add_space(10.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(skip_note).color(theme::TEXT_MUTED).size(11.5),
+                                RichText::new(skip_note).color(theme::CH_MUTED).size(11.5),
                             )
                             .wrap(),
                         );
@@ -2928,7 +3341,7 @@ impl GuardGuiApp {
                             } else {
                                 "Start Recording"
                             };
-                            if theme::accent_button(ui, label, !ch.submitting).clicked() {
+                            if theme::challenge_button(ui, label, !ch.submitting).clicked() {
                                 // Anti-cheat: stop James audio playback before opening mic!
                                 self.audio.stop_playback_only();
                                 self.stt_last_error = None;
@@ -2950,7 +3363,7 @@ impl GuardGuiApp {
                             }
                         }
                         UiSttState::Loading | UiSttState::Transcribing => {
-                            let _ = theme::accent_button(
+                            let _ = theme::challenge_button(
                                 ui,
                                 if matches!(self.stt_state, UiSttState::Loading) {
                                     "Loading speech model..."
@@ -2980,7 +3393,7 @@ impl GuardGuiApp {
                         };
                         let highlight_skip = matches!(self.stt_state, UiSttState::Unavailable(_));
                         let clicked = if highlight_skip {
-                            theme::accent_button(ui, skip_label, !ch.submitting).clicked()
+                            theme::challenge_button(ui, skip_label, !ch.submitting).clicked()
                         } else {
                             ui.add_enabled(!ch.submitting, egui::Button::new(skip_label)).clicked()
                         };
@@ -2989,7 +3402,7 @@ impl GuardGuiApp {
                             submit_payload = Some(StepSubmission::SkipMicrophone);
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::challenge_keep_guard_button(ui, "Keep Guard (Cancel)").clicked() {
                         cancel = true;
                     }
                 });
@@ -3000,13 +3413,13 @@ impl GuardGuiApp {
                 requirement,
                 expires_at,
             } => {
-                theme::subtle_card_frame()
+                theme::challenge_deep_frame()
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             RichText::new("External Smartwatch Verification")
-                                .color(theme::ACCENT_LIGHT)
+                                .color(theme::CH_EMBER)
                                 .size(14.0)
                                 .strong(),
                         );
@@ -3015,47 +3428,101 @@ impl GuardGuiApp {
                                 RichText::new(format!(
                                     "Provider: {provider:?}\nRequirement: {requirement:?}\nNonce: {challenge_nonce}\nExpires at unix epoch: {expires_at}"
                                 ))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::CH_MUTED),
                             )
                             .wrap(),
                         );
                     });
                 ui.add_space(12.0);
-                if ui.button("Cancel").clicked() {
+                if theme::challenge_keep_guard_button(ui, "Keep Guard (Cancel)").clicked() {
                     cancel = true;
                 }
             }
         }
 
-        // TODO: remove before final release
-        if ENABLE_DEV_SKIP {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !ch.submitting,
-                        egui::Button::new(
-                            RichText::new("Skip Step [DEV TEST]")
-                                .color(theme::STATUS_AMBER)
-                                .size(11.5),
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.stt.send(SttCmd::CancelRecording);
-                    submit_payload = Some(StepSubmission::DevSkipStep);
-                }
-            });
-        }
+            // TODO: remove before final release
+            if ENABLE_DEV_SKIP {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !ch.submitting,
+                            egui::Button::new(
+                                RichText::new("Skip Step [DEV TEST]")
+                                    .color(theme::CH_MUTED)
+                                    .size(11.5),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.stt.send(SttCmd::CancelRecording);
+                        submit_payload = Some(StepSubmission::DevSkipStep);
+                    }
+                });
+            }
 
-        if let Some(err) = &ch.error {
-            ui.add_space(10.0);
-            theme::chip(ui, err, theme::STATUS_RED);
+            if let Some(err) = &ch.error {
+                ui.add_space(10.0);
+                theme::chip(ui, err, theme::CH_CRIMSON);
+            }
+        };
+
+        let avail_w = ui.available_width();
+        if let Some(art) = &active_art {
+            if avail_w >= 840.0 {
+                let gap = 16.0_f32;
+                let right_w = ((avail_w - gap) * 0.46).clamp(380.0, 580.0);
+                let left_w = (avail_w - gap - right_w).max(400.0);
+                let art_max_w = (right_w - 30.0).max(260.0);
+                let art_max_h = (ctx.screen_rect().height() - 280.0).clamp(380.0, 560.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.set_max_width(left_w);
+                            draw_step_column(ui);
+                        },
+                    );
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(right_w);
+                            ui.set_max_width(right_w);
+                            render_artwork_card(
+                                ui,
+                                art,
+                                art_max_w,
+                                art_max_h,
+                                theme::ThemeMode::ChallengeObsidian,
+                            );
+                        },
+                    );
+                });
+            } else {
+                draw_step_column(ui);
+                ui.add_space(12.0);
+                let art_max_w = (avail_w - 30.0).clamp(240.0, 640.0);
+                render_artwork_card(
+                    ui,
+                    art,
+                    art_max_w,
+                    400.0,
+                    theme::ThemeMode::ChallengeObsidian,
+                );
+            }
+        } else {
+            draw_step_column(ui);
         }
 
         if let Some(submission) = submit_payload {
             ch.submitting = true;
             ch.error = None;
+            self.challenge = Some(ch);
             self.worker.send(WorkerCmd::AdvanceStep {
                 session_id: session.session_id,
                 submission,
@@ -3069,6 +3536,71 @@ impl GuardGuiApp {
             self.stt_state = UiSttState::Idle;
             self.challenge = None;
             self.page = ret;
+        } else {
+            self.challenge = Some(ch);
+        }
+    }
+
+    fn sync_challenge_window_size(&mut self, ctx: &egui::Context) {
+        let in_challenge = self.page == Page::Challenge && self.challenge.is_some();
+        let (monitor_size, inner_rect, outer_rect, maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.monitor_size,
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+            )
+        });
+
+        if in_challenge && !self.challenge_window_expanded {
+            if !maximized {
+                let (target_w, target_h) = if let Some(mon) = monitor_size {
+                    (
+                        CHALLENGE_WINDOW_TARGET.x.min((mon.x - 60.0).max(940.0)),
+                        CHALLENGE_WINDOW_TARGET.y.min((mon.y - 90.0).max(680.0)),
+                    )
+                } else {
+                    (CHALLENGE_WINDOW_TARGET.x, CHALLENGE_WINDOW_TARGET.y)
+                };
+                if let Some(ir) = inner_rect {
+                    let cur = ir.size();
+                    self.pre_challenge_window_size = Some(cur);
+                    let new_size = Vec2::new(cur.x.max(target_w), cur.y.max(target_h));
+                    if new_size.x > cur.x + 2.0 || new_size.y > cur.y + 2.0 {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(new_size));
+                        if let (Some(or), Some(mon)) = (outer_rect, monitor_size) {
+                            let dx = (new_size.x - cur.x).max(0.0);
+                            let dy = (new_size.y - cur.y).max(0.0);
+                            let max_x = (mon.x - (or.width() + dx) - 20.0).max(0.0);
+                            let max_y = (mon.y - (or.height() + dy) - 40.0).max(0.0);
+                            let clamped_x = or.min.x.clamp(0.0, max_x);
+                            let clamped_y = or.min.y.clamp(0.0, max_y);
+                            if (clamped_x - or.min.x).abs() > 1.0
+                                || (clamped_y - or.min.y).abs() > 1.0
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    egui::pos2(clamped_x, clamped_y),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        target_w, target_h,
+                    )));
+                }
+            }
+            self.challenge_window_expanded = true;
+        } else if !in_challenge && self.challenge_window_expanded {
+            if !maximized {
+                if let Some(prev) = self.pre_challenge_window_size.take() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(prev));
+                }
+            } else {
+                self.pre_challenge_window_size = None;
+            }
+            self.challenge_window_expanded = false;
         }
     }
 
@@ -3138,12 +3670,6 @@ impl Drop for GuardGuiApp {
 
 impl eframe::App for GuardGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(windows)]
-        if !self.dark_titlebar_applied {
-            theme::apply_dark_titlebar_by_title(WINDOW_TITLE);
-            self.dark_titlebar_applied = true;
-        }
-
         self.poll_events();
         self.poll_stt_events();
 
@@ -3169,6 +3695,41 @@ impl eframe::App for GuardGuiApp {
             }
         }
 
+        self.sync_challenge_window_size(ctx);
+
+        let desired_mode = match self.page {
+            Page::QuoteOfTheDay => theme::ThemeMode::QotdLight,
+            Page::Challenge => theme::ThemeMode::ChallengeObsidian,
+            _ => theme::ThemeMode::DefaultDark,
+        };
+        if self.applied_theme_mode != Some(desired_mode) {
+            theme::apply_theme_mode(ctx, desired_mode);
+            #[cfg(windows)]
+            theme::set_titlebar_dark_mode(
+                WINDOW_TITLE,
+                desired_mode != theme::ThemeMode::QotdLight,
+            );
+            self.applied_theme_mode = Some(desired_mode);
+        }
+
+        let (sidebar_fill, sidebar_border, central_fill) = match desired_mode {
+            theme::ThemeMode::QotdLight => (
+                theme::QOTD_SIDEBAR,
+                theme::QOTD_BORDER,
+                theme::QOTD_BG,
+            ),
+            theme::ThemeMode::ChallengeObsidian => (
+                theme::CH_SIDEBAR_BLACK,
+                theme::CH_BORDER,
+                theme::CH_BG_BLACK,
+            ),
+            theme::ThemeMode::DefaultDark => (
+                theme::BG_CHARCOAL,
+                theme::BORDER_SUBTLE,
+                theme::PANEL_DARK,
+            ),
+        };
+
         if matches!(
             self.page,
             Page::Overview | Page::YoutubeGuard | Page::SteamGuard
@@ -3186,18 +3747,18 @@ impl eframe::App for GuardGuiApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CHARCOAL)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .fill(sidebar_fill)
+                    .stroke(Stroke::new(1.0_f32, sidebar_border))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.draw_sidebar(ui);
+                self.draw_sidebar(ui, desired_mode);
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::PANEL_DARK)
+                    .fill(central_fill)
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
@@ -3217,6 +3778,7 @@ impl eframe::App for GuardGuiApp {
 
                         match self.page {
                             Page::Overview => self.draw_overview(ui),
+                            Page::QuoteOfTheDay => self.draw_quote_of_the_day(ctx, ui),
                             Page::AddDomain => self.draw_add_domain(ui),
                             Page::BlockedSites => self.draw_blocked_sites(ui),
                             Page::UrlPaths => self.draw_url_paths(ui),
@@ -3230,6 +3792,72 @@ impl eframe::App for GuardGuiApp {
                     });
             });
     }
+}
+
+fn render_artwork_card(
+    ui: &mut egui::Ui,
+    art: &(egui::TextureId, u32, u32, artwork_gallery::ArtworkEntry),
+    max_w: f32,
+    max_h: f32,
+    mode: theme::ThemeMode,
+) {
+    let (tex_id, width, height, entry) = art;
+    let (frame, title_col, sub_col) = match mode {
+        theme::ThemeMode::QotdLight => (
+            theme::qotd_card_frame().inner_margin(egui::Margin::same(14)),
+            theme::QOTD_INK,
+            theme::QOTD_MUTED,
+        ),
+        theme::ThemeMode::ChallengeObsidian => (
+            theme::challenge_card_frame().inner_margin(egui::Margin::same(14)),
+            theme::CH_TEXT,
+            theme::CH_MUTED,
+        ),
+        theme::ThemeMode::DefaultDark => (
+            theme::card_frame().inner_margin(egui::Margin::same(14)),
+            theme::TEXT_PRIMARY,
+            theme::TEXT_MUTED,
+        ),
+    };
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let nat_w = (*width).max(1) as f32;
+        let nat_h = (*height).max(1) as f32;
+        let scale = (max_w / nat_w).min(max_h / nat_h);
+        let display_size = Vec2::new(nat_w * scale, nat_h * scale);
+
+        ui.vertical_centered(|ui| {
+            ui.add(
+                egui::Image::new((*tex_id, display_size))
+                    .corner_radius(CornerRadius::same(8)),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} — {} ({})",
+                        entry.title, entry.artist, entry.year
+                    ))
+                    .color(title_col)
+                    .size(12.5)
+                    .strong(),
+                )
+                .selectable(false)
+                .wrap(),
+            );
+            if !entry.significance.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&entry.significance)
+                            .font(FontId::new(12.5, theme::quote_serif_italic_family()))
+                            .color(sub_col),
+                    )
+                    .selectable(false)
+                    .wrap(),
+                );
+            }
+        });
+    });
 }
 
 fn find_uninstall_script() -> Option<PathBuf> {
@@ -3498,5 +4126,46 @@ mod tests {
         assert_eq!(p2, 1.0);
         assert_eq!(r2, 0);
         assert!(ok2);
+    }
+
+    #[test]
+    fn days_from_civil_handles_leap_years_and_year_rollover() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2024, 2, 29) - days_from_civil(2024, 2, 28), 1);
+        assert_eq!(days_from_civil(2024, 3, 1) - days_from_civil(2024, 2, 29), 1);
+        assert_eq!(days_from_civil(2025, 3, 1) - days_from_civil(2025, 2, 28), 1);
+        assert_eq!(days_from_civil(2027, 1, 1) - days_from_civil(2026, 12, 31), 1);
+    }
+
+    #[test]
+    fn format_calendar_date_formats_human_readable_date() {
+        assert_eq!(format_calendar_date(2026, 12, 29), "December 29, 2026");
+        assert_eq!(format_calendar_date(2027, 1, 5), "January 5, 2027");
+    }
+
+    #[test]
+    fn quote_of_the_day_is_deterministic_and_cycles_without_repeats() {
+        let bank = QuoteBank::embedded();
+        let n = bank.quotes.len();
+        assert!(n > 0);
+        let base_day = days_from_civil(2026, 12, 29);
+
+        // Deterministic for same day and offset
+        assert_eq!(
+            select_quote_of_the_day_index(n, base_day, 0),
+            select_quote_of_the_day_index(n, base_day, 0)
+        );
+        assert_eq!(
+            select_quote_of_the_day_index(n, base_day, 1),
+            select_quote_of_the_day_index(n, base_day + 1, 0)
+        );
+
+        // Full cycle over n consecutive days visits every quote index once
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        for offset in 0..n as isize {
+            let idx = select_quote_of_the_day_index(n, base_day, offset).unwrap();
+            assert!(seen.insert(idx), "duplicate quote index {idx} at offset {offset}");
+        }
+        assert_eq!(seen.len(), n);
     }
 }
