@@ -22,8 +22,9 @@ pub const DEFAULT_SESSION_TTL_SECS: u64 = 1800; // 30 min max overall cap
 pub const SESSION_INACTIVITY_TIMEOUT_SECS: u64 = 300;
 /// Temporary testing convenience flag allowing immediate step skipping in
 /// non-final builds.
-// TODO: remove before final release
-pub const ENABLE_DEV_SKIP: bool = true;
+/// Enabled only in developer/testing builds; compiled out (`false`) when
+/// built with `--features shared/final-user` (the Final User installer profile).
+pub const ENABLE_DEV_SKIP: bool = !cfg!(feature = "final-user");
 pub const DEFAULT_SEGMENT_COOLDOWN_SECS: u64 = 0;
 pub const DEFAULT_RECENT_HISTORY_SIZE: usize = 75;
 pub const DEFAULT_SHORT_WORD_THRESHOLD: usize = 22;
@@ -2045,6 +2046,27 @@ mod tests {
             )
             .unwrap();
         let sid = view.session_id.clone();
+
+        if !ENABLE_DEV_SKIP {
+            // In Final User builds (`--features shared/final-user`), DevSkipStep is strictly rejected.
+            assert!(mgr
+                .advance_at(&sid, StepSubmission::DevSkipStep, &key, 1120)
+                .is_err());
+            // Verify 5-minute inactivity expiration still works using real AudioListened step
+            let next = match mgr
+                .advance_at(&sid, StepSubmission::AudioListened, &key, 1120)
+                .unwrap()
+            {
+                AdvanceOutcome::InProgress(v) => v,
+                AdvanceOutcome::Completed { .. } => panic!("expected next step"),
+            };
+            assert_eq!(next.current_step_index, 1);
+            let err = mgr
+                .advance_at(&sid, StepSubmission::AudioListened, &key, 1120 + 300)
+                .unwrap_err();
+            assert!(err.contains("5 minutes of inactivity"));
+            return;
+        }
 
         // DevSkipStep advances cleanly before inactivity limit (e.g. +120s)
         let next = match mgr

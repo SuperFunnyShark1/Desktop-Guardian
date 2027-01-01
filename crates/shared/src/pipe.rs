@@ -37,7 +37,7 @@ use crate::ipc::{RequestEnvelope, ResponseEnvelope};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const PIPE_BUF_SIZE: u32 = 8192;
-const MAX_CONCURRENT_CLIENTS: usize = 8;
+const MAX_CONCURRENT_CLIENTS: usize = 16;
 const ACCEPT_POLL_MS: u32 = 250;
 pub const DEFAULT_IO_TIMEOUT_MS: u32 = 5_000;
 

@@ -72,7 +72,10 @@ param(
     [string]$BundleSourceDir = "",
     [string]$OnnxRuntimeDll = "",
     [switch]$DisableYoutubeGuard,
+    [switch]$NoYoutubeSteamBlocking,
     [switch]$LaunchTray,
+    [switch]$FinalUser,
+    [switch]$Upgrade,
     [switch]$Harden,
     [switch]$DryRun
 )
@@ -101,6 +104,7 @@ $SidUsers = "*S-1-5-32-545"
 #                        (NO stop WP, NO delete SD, NO change config DC, NO pause DT)
 #   IU / SU:             read-only query
 $HardenedServiceSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+$DefaultServiceSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
 
 # Verified CleanBrowsing DNS resolvers (https://cleanbrowsing.org/filters/):
 $SafeDnsServers = @{
@@ -117,7 +121,10 @@ $SafeDnsServers = @{
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe", "guard-gui.exe")
+$RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-ext-host.exe", "guard-tray.exe", "guard-gui.exe")
+$NativeHostName = "com.desktopguardian.subtitles"
+$ChromiumExtensionId = "fcbpmnpdhcfphpnmhimeflbccoagfhjj"
+$FirefoxExtensionId = "italian-subtitles@desktopguardian.local"
 
 function Test-AllBinsPresent {
     param([string]$Dir)
@@ -134,9 +141,13 @@ function Test-AllBinsPresent {
 
 $SourceKind = "custom (-SourceDir)"
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+    $FinalUserReleaseDir = Join-Path $RepoRoot "target\final-user\release"
     $ReleaseDir = Join-Path $RepoRoot "target\release"
     $DebugDir = Join-Path $RepoRoot "target\debug"
-    if (Test-AllBinsPresent -Dir $ReleaseDir) {
+    if ($FinalUser) {
+        $SourceDir = $FinalUserReleaseDir
+        $SourceKind = "final-user release (--features shared/final-user)"
+    } elseif (Test-AllBinsPresent -Dir $ReleaseDir) {
         $SourceDir = $ReleaseDir
         $SourceKind = "release (preferred)"
     } else {
@@ -148,6 +159,7 @@ if ([string]::IsNullOrWhiteSpace($SourceDir)) {
 $SrcService = Join-Path $SourceDir "guard-service.exe"
 $SrcWatchdog = Join-Path $SourceDir "guard-watchdog.exe"
 $SrcClient = Join-Path $SourceDir "guard-client.exe"
+$SrcExtHost = Join-Path $SourceDir "guard-ext-host.exe"
 $SrcTray = Join-Path $SourceDir "guard-tray.exe"
 $SrcGui = Join-Path $SourceDir "guard-gui.exe"
 $SrcUninstall = Join-Path $PSScriptRoot "uninstall.ps1"
@@ -155,8 +167,13 @@ $SrcUninstall = Join-Path $PSScriptRoot "uninstall.ps1"
 $DstService = Join-Path $InstallDir "guard-service.exe"
 $DstWatchdog = Join-Path $InstallDir "guard-watchdog.exe"
 $DstClient = Join-Path $InstallDir "guard-client.exe"
+$DstExtHost = Join-Path $InstallDir "guard-ext-host.exe"
 $DstTray = Join-Path $InstallDir "guard-tray.exe"
 $DstGui = Join-Path $InstallDir "guard-gui.exe"
+$DstExtensionDir = Join-Path $InstallDir "extension"
+$DstSubtitlesDir = Join-Path $InstallDir "subtitles"
+$DstChromiumNativeManifest = Join-Path $DstExtensionDir "native-host-chromium.json"
+$DstFirefoxNativeManifest = Join-Path $DstExtensionDir "native-host-firefox.json"
 $DstBundleDir = Join-Path $InstallDir "catguard_bundle"
 $DstOnnxDll = Join-Path $InstallDir "onnxruntime.dll"
 $DstChallengesDir = Join-Path $InstallDir "challenges"
@@ -167,6 +184,21 @@ $DstScriptsDir = Join-Path $InstallDir "scripts"
 $DstUninstall = Join-Path $DstScriptsDir "uninstall.ps1"
 $KeyPath = Join-Path $DataDir "guard.key"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
+
+$ResolvedExtensionDir = ""
+foreach ($ecand in @((Join-Path $SourceDir "extension"), (Join-Path $RepoRoot "extension"))) {
+    if (-not [string]::IsNullOrWhiteSpace($ecand) -and (Test-Path -LiteralPath (Join-Path $ecand "chromium\manifest.json"))) {
+        $ResolvedExtensionDir = $ecand
+        break
+    }
+}
+$ResolvedSubtitlesDir = ""
+foreach ($scand in @((Join-Path $SourceDir "subtitles"), (Join-Path $RepoRoot "subtitles"))) {
+    if (-not [string]::IsNullOrWhiteSpace($scand) -and (Test-Path -LiteralPath $scand)) {
+        $ResolvedSubtitlesDir = $scand
+        break
+    }
+}
 
 # Resolve portable quote challenges directory (metadata + pre-rendered audio/)
 $ResolvedChallengesDir = ""
@@ -253,10 +285,13 @@ if ($EnableSafeSearch) {
 if ($BlockTorInstallers) {
     $ServiceArgs = "$ServiceArgs --block-tor-installers"
 }
-if ($DisableSteamCef) {
+if ($DisableSteamCef -or $NoYoutubeSteamBlocking) {
     $ServiceArgs = "$ServiceArgs --no-steam-cef"
 } else {
     $ServiceArgs = "$ServiceArgs --steam-cef-port $SteamCefPort"
+}
+if ($NoYoutubeSteamBlocking) {
+    $ServiceArgs = "$ServiceArgs --no-youtube-blocking --no-steam-guard"
 }
 if ($DisableYoutubeGuard) {
     $ServiceArgs = "$ServiceArgs --no-youtube-guard"
@@ -325,18 +360,22 @@ function Assert-Administrator {
 
 if (-not $DryRun) {
     Assert-Administrator
-    if (Test-Path -LiteralPath $HardenedMarkerPath) {
-        throw "Existing hardened install detected (`"$HardenedMarkerPath`"). Complete the Uninstall challenge first (or see README.md Emergency Recovery) before reinstalling."
+    if ((Test-Path -LiteralPath $HardenedMarkerPath) -and (-not $Upgrade)) {
+        throw "Existing hardened install detected (`"$HardenedMarkerPath`"). Re-run via install.bat (or pass -Upgrade) to upgrade in place, or uninstall first."
     }
-    foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient, $SrcTray, $SrcGui)) {
+    foreach ($bin in @($SrcService, $SrcWatchdog, $SrcClient, $SrcExtHost, $SrcTray, $SrcGui)) {
         if (-not (Test-Path -LiteralPath $bin)) {
+            if ($FinalUser) {
+                throw "Missing Final User binary: `"$bin`". Build first with 'cargo build --release --workspace --features shared/final-user --target-dir target\final-user' or run install.bat."
+            }
             throw "Missing built binary: `"$bin`". Build first with 'cargo build --release --workspace'."
         }
     }
 }
 
-Write-Host "Desktop Guardian Installer (Phase 9)"
+Write-Host "Desktop Guardian Installer (Phase 17)"
 Write-Host "  Mode:         $(if ($DryRun) { 'DRY-RUN (no system changes)' } else { 'LIVE' })"
+Write-Host "  Build profile:$(if ($FinalUser) { ' FINAL USER VERSION (all developer buttons & dev-skip compiled out)' } else { ' Standard / Developer build' })"
 Write-Host "  Source dir:   `"$SourceDir`" [$SourceKind]"
 Write-Host "  Install dir:  `"$InstallDir`""
 Write-Host "  Data dir:     `"$DataDir`""
@@ -345,7 +384,9 @@ Write-Host "  Safe DNS:     $(if ($EnableSafeDns) { "ENABLED ($SafeDnsProfile - 
 Write-Host "  SafeSearch:   $(if ($EnableSafeSearch) { "ENABLED (Chromium ForceGoogleSafeSearch=1, YT=$(if ($EffectiveYouTubeRestrict -eq 0) { 'OFF' } else { $EffectiveYouTubeRestrict }))" } else { 'DISABLED (pass -EnableSafeSearch to enable)' })"
 Write-Host "  Tor ports:    $(if ($BlockTorPorts) { 'ENABLED (outbound TCP 9001, 9030 blocked)' } else { 'DISABLED (pass -BlockTorPorts to enable)' })"
 Write-Host "  Tor install:  $(if ($BlockTorInstallers) { 'ENABLED (--block-tor-installers)' } else { 'DISABLED (pass -BlockTorInstallers to enable)' })"
-Write-Host "  Steam CEF:    $(if ($DisableSteamCef) { 'DISABLED (--no-steam-cef)' } else { "ENABLED (loopback port $SteamCefPort; restart Steam after install)" })"
+Write-Host "  Steam CEF:    $(if ($DisableSteamCef -or $NoYoutubeSteamBlocking) { 'DISABLED (YouTube & Steam blocking off)' } else { "ENABLED (loopback port $SteamCefPort; restart Steam after install)" })"
+Write-Host "  YT/Steam blk: $(if ($NoYoutubeSteamBlocking) { 'OFF (Web + Italian Subtitles only)' } else { 'ON (YouTube AI + Steam 40m/6h Guard)' })"
+Write-Host "  Upgrade mode: $Upgrade"
 $OrtDisplay = if ($ResolvedOnnxDll) { $ResolvedOnnxDll } else { "download official v$OrtVersion" }
 $YtDisplay = if ($DisableYoutubeGuard) {
     "DISABLED (--no-youtube-guard)"
@@ -373,26 +414,50 @@ $ChArtDisplay = if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesArtwork
     "NOT FOUND (no artworks; run scripts\fetch_artworks.py)"
 }
 Write-Host "  Artworks:     $ChArtDisplay"
+$ExtDisplay = if (-not [string]::IsNullOrWhiteSpace($ResolvedExtensionDir)) {
+    "ENABLED (staging `"$ResolvedExtensionDir`" -> `"$DstExtensionDir`" + Native Host $NativeHostName)"
+} else {
+    "NOT FOUND (extension/ directory missing)"
+}
+Write-Host "  IT Subtitles: $ExtDisplay"
 Write-Host "  Launch tray:  $LaunchTray"
 Write-Host "  Hardening:    $(if ($Harden) { 'ENABLED (opt-in -Harden)' } else { 'DISABLED (pass -Harden to enable)' })"
 Write-Host ""
 
-# Stop any running non-hardened instances before replacing binaries
+# Stop any running instances before replacing binaries (and unlock previous ACLs/DACLs when upgrading)
 Invoke-Step `
-    -Description "Stop existing Desktop Guardian processes/services before updating binaries" `
+    -Description "Prepare existing Desktop Guardian installation for clean in-place update" `
     -DisplayCommands @(
+        "If upgrading an older hardened install: restore default service DACLs and folder ACLs (preserving DataDir settings/keys)",
         "sc.exe stop `"$WatchdogName`" (if running)",
         "sc.exe stop `"$ServiceName`" (if running)",
-        "Get-Process -Name 'guard-gui','guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force"
+        "Get-Process -Name 'guard-gui','guard-tray','guard-ext-host' -ErrorAction SilentlyContinue | Stop-Process -Force"
     ) `
     -Action {
+        if ($Upgrade) {
+            foreach ($svc in @($WatchdogName, $ServiceName)) {
+                & sc.exe query $svc *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    & sc.exe sdset $svc $DefaultServiceSddl *> $null
+                }
+            }
+            foreach ($dir in @($InstallDir, $DataDir)) {
+                if (Test-Path -LiteralPath $dir) {
+                    & icacls.exe $dir /inheritance:e /grant:r "${SidSystem}:(OI)(CI)F" "${SidAdmins}:(OI)(CI)F" *> $null
+                    & icacls.exe (Join-Path $dir "*") /reset /T /C *> $null
+                }
+            }
+            if (Test-Path -LiteralPath $HardenedMarkerPath) {
+                Remove-Item -Force -LiteralPath $HardenedMarkerPath -ErrorAction SilentlyContinue
+            }
+        }
         foreach ($svc in @($WatchdogName, $ServiceName)) {
             & sc.exe query $svc *> $null
             if ($LASTEXITCODE -eq 0) {
                 & sc.exe stop $svc *> $null
             }
         }
-        Get-Process -Name "guard-gui", "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "guard-gui", "guard-tray", "guard-ext-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
     }
 
@@ -412,19 +477,80 @@ Invoke-Step `
 Invoke-Step `
     -Description "Copy binaries and uninstall script to install directory" `
     -DisplayCommands @(
-        "Copy-Item -Force `"$SrcService`", `"$SrcWatchdog`", `"$SrcClient`", `"$SrcTray`", `"$SrcGui`" -Destination `"$InstallDir`"",
+        "Copy-Item -Force `"$SrcService`", `"$SrcWatchdog`", `"$SrcClient`", `"$SrcExtHost`", `"$SrcTray`", `"$SrcGui`" -Destination `"$InstallDir`"",
         "Copy-Item -Force `"$SrcUninstall`" -Destination `"$DstUninstall`""
     ) `
     -Action {
         Copy-Item -Force -LiteralPath $SrcService -Destination $DstService
         Copy-Item -Force -LiteralPath $SrcWatchdog -Destination $DstWatchdog
         Copy-Item -Force -LiteralPath $SrcClient -Destination $DstClient
+        Copy-Item -Force -LiteralPath $SrcExtHost -Destination $DstExtHost
         Copy-Item -Force -LiteralPath $SrcTray -Destination $DstTray
         Copy-Item -Force -LiteralPath $SrcGui -Destination $DstGui
         if (Test-Path -LiteralPath $SrcUninstall) {
             Copy-Item -Force -LiteralPath $SrcUninstall -Destination $DstUninstall
         }
     }
+
+if (-not [string]::IsNullOrWhiteSpace($ResolvedExtensionDir)) {
+    $NativeRegTargets = @(
+        @{ Path = "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\$NativeHostName"; Manifest = $DstChromiumNativeManifest },
+        @{ Path = "HKLM:\SOFTWARE\Vivaldi\NativeMessagingHosts\$NativeHostName"; Manifest = $DstChromiumNativeManifest },
+        @{ Path = "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\$NativeHostName"; Manifest = $DstChromiumNativeManifest },
+        @{ Path = "HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\$NativeHostName"; Manifest = $DstChromiumNativeManifest },
+        @{ Path = "HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\$NativeHostName"; Manifest = $DstFirefoxNativeManifest }
+    )
+    Invoke-Step `
+        -Description "Stage browser extension and register Native Messaging host ($NativeHostName)" `
+        -DisplayCommands @(
+            "Copy-Item -Recurse -Force `"$ResolvedExtensionDir\*`" -Destination `"$DstExtensionDir`"",
+            "Write `"$DstChromiumNativeManifest`" and `"$DstFirefoxNativeManifest`" pointing to `"$DstExtHost`"",
+            "Register HKLM NativeMessagingHosts\$NativeHostName for Chrome, Vivaldi, Edge, Brave, and Firefox"
+        ) `
+        -Action {
+            New-Item -ItemType Directory -Force -Path $DstExtensionDir | Out-Null
+            Copy-Item -Recurse -Force -Path (Join-Path $ResolvedExtensionDir "*") -Destination $DstExtensionDir
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $chObj = @{
+                name = $NativeHostName
+                description = "Desktop Guardian Italian Learning Subtitles Native Host"
+                path = $DstExtHost
+                type = "stdio"
+                allowed_origins = @("chrome-extension://$ChromiumExtensionId/")
+            }
+            $ffObj = @{
+                name = $NativeHostName
+                description = "Desktop Guardian Italian Learning Subtitles Native Host"
+                path = $DstExtHost
+                type = "stdio"
+                allowed_extensions = @($FirefoxExtensionId)
+            }
+            [System.IO.File]::WriteAllText($DstChromiumNativeManifest, ($chObj | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText($DstFirefoxNativeManifest, ($ffObj | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
+            foreach ($t in $NativeRegTargets) {
+                New-Item -Path $t.Path -Force | Out-Null
+                Set-ItemProperty -LiteralPath $t.Path -Name "(Default)" -Value $t.Manifest
+            }
+        }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ResolvedSubtitlesDir)) {
+    Invoke-Step `
+        -Description "Copy Italian subtitle lexicon metadata (and offline it_en_lexicon.sqlite when present) to `"$DstSubtitlesDir`"" `
+        -DisplayCommands @(
+            "New-Item -ItemType Directory -Force -Path `"$DstSubtitlesDir`"",
+            "Copy-Item -Force `"$ResolvedSubtitlesDir\lexicon_manifest.json`", `"README.md`", `"it_en_lexicon.sqlite`" (when present) -> `"$DstSubtitlesDir`""
+        ) `
+        -Action {
+            New-Item -ItemType Directory -Force -Path $DstSubtitlesDir | Out-Null
+            foreach ($sf in @("lexicon_manifest.json", "README.md", "it_en_lexicon.sqlite")) {
+                $srcSf = Join-Path $ResolvedSubtitlesDir $sf
+                if (Test-Path -LiteralPath $srcSf) {
+                    Copy-Item -Force -LiteralPath $srcSf -Destination (Join-Path $DstSubtitlesDir $sf)
+                }
+            }
+        }
+}
 
 if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {
     Invoke-Step `

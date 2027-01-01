@@ -7,6 +7,7 @@ mod process_enforcer;
 mod steam_cef;
 mod steam_game_tracker;
 mod steam_watcher;
+mod subtitle_engine;
 mod tray_sentinel;
 mod youtube_fetch;
 mod youtube_guard;
@@ -48,12 +49,14 @@ use shared::quote_challenge::{
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use shared::steam_budget::SteamWatchBudget;
+use shared::subtitles::{SubtitleRuntimeStatus, SubtitleSettings};
 use shared::url_path::{is_hidden_default_url_path, normalize_url_path};
 use shared::youtube::{
     expand_effective_blocked_domains, YoutubeBudgetStatus, YoutubeWatchBudget,
 };
 use steam_game_tracker::SteamGameTracker;
 use steam_watcher::{LoggingSteamPolicyCheck, SteamPollEvent, SteamPolicyOutcome, SteamWatcher};
+use subtitle_engine::{ContextualTranslator, SubtitleEngine};
 
 const UNINSTALL_STAND_DOWN_TTL_SECS: u64 = 900; // 15 minutes
 const MAX_PAUSE_MINUTES: u32 = 24 * 60;
@@ -161,7 +164,10 @@ struct ServiceConfig {
     steam_dir: Option<PathBuf>,
     catguard_bundle: Option<PathBuf>,
     onnxruntime_dll: Option<PathBuf>,
+    subtitle_lexicon: Option<PathBuf>,
     no_youtube_guard: bool,
+    no_youtube_blocking: bool,
+    no_steam_guard: bool,
 }
 
 fn parse_args() -> Result<ServiceConfig, String> {
@@ -186,7 +192,10 @@ fn parse_args() -> Result<ServiceConfig, String> {
     let mut steam_dir: Option<PathBuf> = None;
     let mut catguard_bundle: Option<PathBuf> = None;
     let mut onnxruntime_dll: Option<PathBuf> = None;
+    let mut subtitle_lexicon: Option<PathBuf> = None;
     let mut no_youtube_guard = false;
+    let mut no_youtube_blocking = false;
+    let mut no_steam_guard = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -229,6 +238,9 @@ fn parse_args() -> Result<ServiceConfig, String> {
                 hosts_file = Some(PathBuf::from(val));
             }
             "--doh-hkcu-prefix" => {
+                if shared::IS_FINAL_USER_BUILD {
+                    return Err("--doh-hkcu-prefix is disabled in Final User builds".to_string());
+                }
                 let val = args
                     .next()
                     .ok_or_else(|| "--doh-hkcu-prefix requires a registry subkey prefix".to_string())?;
@@ -303,8 +315,22 @@ fn parse_args() -> Result<ServiceConfig, String> {
                     .ok_or_else(|| "--onnxruntime-dll requires a file path".to_string())?;
                 onnxruntime_dll = Some(PathBuf::from(val));
             }
+            "--subtitle-lexicon" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--subtitle-lexicon requires a sqlite file path".to_string())?;
+                subtitle_lexicon = Some(PathBuf::from(val));
+            }
             "--no-youtube-guard" => no_youtube_guard = true,
+            "--no-youtube-blocking" => no_youtube_blocking = true,
+            "--no-steam-guard" => {
+                no_steam_guard = true;
+                no_steam_cef = true;
+            }
             "--test-block-process" => {
+                if shared::IS_FINAL_USER_BUILD {
+                    return Err("--test-block-process is disabled in Final User builds".to_string());
+                }
                 let val = args
                     .next()
                     .ok_or_else(|| "--test-block-process requires an executable basename (e.g. dg_decoy_test.exe)".to_string())?;
@@ -357,7 +383,10 @@ fn parse_args() -> Result<ServiceConfig, String> {
         steam_dir,
         catguard_bundle,
         onnxruntime_dll,
+        subtitle_lexicon,
         no_youtube_guard,
+        no_youtube_blocking,
+        no_steam_guard,
     })
 }
 
@@ -374,7 +403,6 @@ fn print_usage() {
     println!("  --enforce-safesearch        Enforce Chromium ForceGoogleSafeSearch (YouTube Restrict stays OFF unless set)");
     println!("  --youtube-restrict <0|1|2>  YouTube Restricted Mode (0=Off [default], 1=Moderate, 2=Strict)");
     println!("  --hosts-file <path>         Override hosts target path (enables live hosts patching for that file)");
-    println!("  --doh-hkcu-prefix <prefix>  Enable live DoH policy writes under HKCU\\<prefix> (safe testing)");
     println!("  --no-flush-dns              Skip running 'ipconfig /flushdns' after hosts updates");
     println!("  --check-interval <secs>     Integrity check interval (default: {DEFAULT_CHECK_INTERVAL_SECS})");
     println!("  --steam-interval <secs>     Steam watcher poll interval (default: {DEFAULT_STEAM_INTERVAL_SECS})");
@@ -386,8 +414,14 @@ fn print_usage() {
     println!("  --steam-dir <path>          Override detected Steam install directory");
     println!("  --catguard-bundle <path>    Override CatGuard AI bundle directory");
     println!("  --onnxruntime-dll <path>    Override onnxruntime.dll path for CatGuard AI");
+    println!("  --subtitle-lexicon <path>   Override IT->EN SQLite lexicon path for Italian Subtitles");
     println!("  --no-youtube-guard          Disable CatGuard YouTube AI Guard initialization");
-    println!("  --test-block-process <exe>  Console-only decoy executable name for safe termination testing");
+    println!("  --no-youtube-blocking       Disable YouTube blocking while keeping Italian Subtitles AI active");
+    println!("  --no-steam-guard            Disable Steam game budget, CEF watcher, and Steam URL blocks");
+    if !shared::IS_FINAL_USER_BUILD {
+        println!("  --doh-hkcu-prefix <prefix>  Enable live DoH policy writes under HKCU\\<prefix> (safe testing)");
+        println!("  --test-block-process <exe>  Console-only decoy executable name for safe termination testing");
+    }
 }
 
 struct GuardState {
@@ -398,10 +432,13 @@ struct GuardState {
     config_hmac_valid: bool,
     youtube_budget: YoutubeWatchBudget,
     steam_budget: SteamWatchBudget,
+    subtitle_settings: SubtitleSettings,
     steam_games: SteamGameTracker,
     last_steam_game_poll: Instant,
     last_steam_budget_save: Instant,
     enforce_steam_games: bool,
+    no_youtube_blocking: bool,
+    no_steam_guard: bool,
     quote_challenges: QuoteChallengeManager,
     tokens: TokenStore,
     hosts: HostsManager,
@@ -453,6 +490,15 @@ impl GuardState {
                 &steam_budget,
             );
         }
+
+        let subtitle_settings_path = cfg.data_dir.join("subtitle_settings.json");
+        let subtitle_settings_backup_path = cfg.data_dir.join("subtitle_settings.backup.json");
+        let mut subtitle_settings = load_subtitle_settings_with_backup(
+            &subtitle_settings_path,
+            &subtitle_settings_backup_path,
+            &key,
+        )?;
+        subtitle_settings.normalize();
 
         let hosts_backup_path = cfg.data_dir.join("hosts.backup.json");
         let hosts = if let Some(custom_path) = &cfg.hosts_file {
@@ -517,10 +563,13 @@ impl GuardState {
             config_hmac_valid,
             youtube_budget,
             steam_budget,
+            subtitle_settings,
             steam_games: SteamGameTracker::new(),
             last_steam_game_poll: Instant::now(),
             last_steam_budget_save: Instant::now(),
-            enforce_steam_games: cfg.enforce,
+            enforce_steam_games: cfg.enforce && !cfg.no_steam_guard,
+            no_youtube_blocking: cfg.no_youtube_blocking,
+            no_steam_guard: cfg.no_steam_guard,
             quote_challenges: QuoteChallengeManager::embedded(quote_history, audio_manifest),
             tokens: TokenStore::default(),
             hosts,
@@ -624,6 +673,25 @@ impl GuardState {
 
     fn steam_budget_backup_path(&self) -> PathBuf {
         self.data_dir.join("steam_budget.backup.json")
+    }
+
+    fn subtitle_settings_path(&self) -> PathBuf {
+        self.data_dir.join("subtitle_settings.json")
+    }
+
+    fn subtitle_settings_backup_path(&self) -> PathBuf {
+        self.data_dir.join("subtitle_settings.backup.json")
+    }
+
+    fn save_subtitle_settings(&mut self) -> io::Result<()> {
+        self.subtitle_settings.normalize();
+        self.subtitle_settings.updated_at = unix_now_secs();
+        save_subtitle_settings_files(
+            &self.subtitle_settings_path(),
+            &self.subtitle_settings_backup_path(),
+            &self.key,
+            &self.subtitle_settings,
+        )
     }
 
     fn save_steam_budget(&mut self) -> io::Result<()> {
@@ -734,7 +802,7 @@ impl GuardState {
         } else {
             expand_effective_blocked_domains(
                 &self.config.blocked_domains,
-                self.config.youtube_guard_enabled,
+                self.config.youtube_guard_enabled && !self.no_youtube_blocking,
             )
         };
         match self.hosts.apply(&self.key, &effective) {
@@ -758,9 +826,19 @@ impl GuardState {
             }
         }
         let manifest_path = self.url_manifest_path();
+        let effective_url_paths: Vec<String> = if self.no_steam_guard {
+            self.config
+                .blocked_url_paths
+                .iter()
+                .filter(|p| !is_hidden_default_url_path(p))
+                .cloned()
+                .collect()
+        } else {
+            self.config.blocked_url_paths.clone()
+        };
         let (url_upd, url_rem, url_errs) = self
             .doh
-            .sync_url_blocklist(&self.config.blocked_url_paths, paused, &manifest_path);
+            .sync_url_blocklist(&effective_url_paths, paused, &manifest_path);
         if url_upd > 0 || url_rem > 0 || !url_errs.is_empty() {
             log_line(&format!("[url-policy] {}", self.doh.last_url_policy_status()));
             for err in &url_errs {
@@ -861,6 +939,7 @@ impl GuardState {
             }
         }
 
+        if !self.no_steam_guard {
         match self.steam_games.poll() {
             Ok(Some(active_game)) => {
                 if !paused {
@@ -920,6 +999,7 @@ impl GuardState {
                 log_error(&format!("[steam-budget] Steam game scan error: {e}"));
             }
         }
+        }
 
         let steam_running = self.steam.snapshot().running;
         let cef_events = self
@@ -940,7 +1020,7 @@ impl GuardState {
         }
         match self.processes.poll(
             paused,
-            self.config.youtube_guard_enabled,
+            self.config.youtube_guard_enabled && !self.no_youtube_blocking,
             &self.config.blocked_processes,
             &self.config.allowed_processes,
         ) {
@@ -1005,6 +1085,7 @@ impl GuardState {
         &mut self,
         env: RequestEnvelope,
         youtube_snapshot: Option<&YoutubeGuardSnapshot>,
+        subtitle_status: Option<SubtitleRuntimeStatus>,
     ) -> ResponseEnvelope {
         if env.version != IPC_PROTOCOL_VERSION {
             return ResponseEnvelope::new(Response::Error {
@@ -1081,9 +1162,14 @@ impl GuardState {
                     tray_sentinel_status: self.tray_sentinel.status().to_string(),
                     last_integrity_check: self.last_integrity_check,
                     check_interval_secs: self.check_interval_secs,
-                    youtube_guard_enabled: yt.enabled,
+                    youtube_guard_enabled: yt.enabled && !self.no_youtube_blocking,
                     youtube_guard_ready: yt.ready,
-                    youtube_guard_status: yt.status.clone(),
+                    youtube_guard_status: if self.no_youtube_blocking {
+                        "blocking disabled by install profile (Italian Subtitles AI active)"
+                            .to_string()
+                    } else {
+                        yt.status.clone()
+                    },
                     youtube_guard_checked: yt.checked,
                     youtube_guard_blocked: yt.blocked,
                     youtube_guard_allowed: yt.allowed,
@@ -1093,6 +1179,10 @@ impl GuardState {
                     steam_budget: self
                         .steam_budget
                         .status_at(budget_now, self.steam_games.current_game_name()),
+                    subtitle_status: subtitle_status.unwrap_or_else(|| SubtitleRuntimeStatus {
+                        settings: self.subtitle_settings.clone(),
+                        ..SubtitleRuntimeStatus::default()
+                    }),
                 })
             }
             Request::AddDomain { domain } => match normalize_domain(&domain) {
@@ -1615,6 +1705,58 @@ impl GuardState {
                     },
                 }
             }
+            Request::GetSubtitleStatus => Response::SubtitleStatus(
+                subtitle_status.unwrap_or_else(|| SubtitleRuntimeStatus {
+                    settings: self.subtitle_settings.clone(),
+                    ..SubtitleRuntimeStatus::default()
+                }),
+            ),
+            Request::UpdateSubtitleSettings { mut settings } => {
+                settings.normalize();
+                self.subtitle_settings = settings.clone();
+                if let Err(e) = self.save_subtitle_settings() {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "io_error".to_string(),
+                        message: format!("failed to persist subtitle settings: {e}"),
+                    });
+                }
+                log_line(&format!(
+                    "[subtitles] Updated settings (enabled={}, offset={}ms, seed={}, preset={:?}).",
+                    self.subtitle_settings.enabled,
+                    self.subtitle_settings.timing_offset_ms,
+                    self.subtitle_settings.session_seed,
+                    self.subtitle_settings.preset
+                ));
+                Response::SubtitleSettingsUpdated {
+                    settings: self.subtitle_settings.clone(),
+                }
+            }
+            Request::ReshuffleSubtitleSeed => {
+                let next_seed = generate_nonce_hex()
+                    .ok()
+                    .and_then(|h| u64::from_str_radix(&h[..16], 16).ok())
+                    .filter(|&v| v != 0 && v != self.subtitle_settings.session_seed)
+                    .unwrap_or_else(|| self.subtitle_settings.session_seed.wrapping_add(1).max(1));
+                self.subtitle_settings.session_seed = next_seed;
+                if let Err(e) = self.save_subtitle_settings() {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "io_error".to_string(),
+                        message: format!("failed to persist reshuffled subtitle seed: {e}"),
+                    });
+                }
+                log_line(&format!("[subtitles] Reshuffled word seed to {next_seed}."));
+                Response::SubtitleSettingsUpdated {
+                    settings: self.subtitle_settings.clone(),
+                }
+            }
+            Request::ExtensionHeartbeat { .. }
+            | Request::CheckItalianVideo { .. }
+            | Request::GlossItalianSentences { .. }
+            | Request::GlossWordInContext { .. } => Response::Error {
+                code: "internal_error".to_string(),
+                message: "Subtitle runtime requests must be handled outside GuardState lock"
+                    .to_string(),
+            },
             Request::ActivateSteamOverride => Response::Error {
                 code: "internal_error".to_string(),
                 message: "ActivateSteamOverride must be handled outside GuardState lock"
@@ -1905,6 +2047,66 @@ fn load_steam_budget_with_backup(
     }
 }
 
+fn save_subtitle_settings_files(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+    settings: &SubtitleSettings,
+) -> io::Result<()> {
+    let envelope = SignedEnvelope::seal(key, settings)?;
+    let json = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes = json.as_bytes();
+    write_atomic(path, bytes)?;
+    write_atomic(backup_path, bytes)?;
+    Ok(())
+}
+
+fn read_signed_subtitle_settings(path: &Path, key: &[u8]) -> Result<SubtitleSettings, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let env: SignedEnvelope =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid envelope JSON: {e}"))?;
+    env.open(key).map_err(|e| format!("HMAC failed: {e}"))
+}
+
+fn load_subtitle_settings_with_backup(
+    path: &Path,
+    backup_path: &Path,
+    key: &[u8],
+) -> io::Result<SubtitleSettings> {
+    if !path.exists() && !backup_path.exists() {
+        let mut settings = SubtitleSettings::default();
+        settings.updated_at = unix_now_secs();
+        save_subtitle_settings_files(path, backup_path, key, &settings)?;
+        return Ok(settings);
+    }
+    match read_signed_subtitle_settings(path, key) {
+        Ok(s) => {
+            if !backup_path.exists() {
+                if let Ok(raw) = fs::read(path) {
+                    let _ = write_atomic(backup_path, &raw);
+                }
+            }
+            Ok(s)
+        }
+        Err(primary_err) => match read_signed_subtitle_settings(backup_path, key) {
+            Ok(b) => {
+                if let Ok(raw) = fs::read(backup_path) {
+                    let _ = write_atomic(path, &raw);
+                }
+                log_line("[subtitles] Restored subtitle_settings.json from HMAC-verified backup.");
+                Ok(b)
+            }
+            Err(backup_err) => {
+                log_error(&format!(
+                    "[subtitles] HMAC verification failed (primary={primary_err}; backup={backup_err}); using defaults."
+                ));
+                Ok(SubtitleSettings::default())
+            }
+        },
+    }
+}
+
 fn spawn_background_loop(
     state: Arc<Mutex<GuardState>>,
     check_interval: Duration,
@@ -2016,6 +2218,17 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
         cfg.data_dir.clone(),
         Arc::new(|msg| log_line(msg)),
     );
+    let subtitle_engine = Arc::new(SubtitleEngine::open(
+        cfg.subtitle_lexicon.as_deref(),
+        &cfg.data_dir,
+    ));
+    {
+        let st = subtitle_engine.runtime_status(SubtitleSettings::default(), false);
+        log_line(&format!(
+            "[subtitles] Engine initialized (lexicon_loaded={}, lemmas={}, forms={}).",
+            st.lexicon_loaded, st.lexicon_lemmas, st.lexicon_forms
+        ));
+    }
     let bg_handle = spawn_background_loop(
         Arc::clone(&state),
         Duration::from_secs(cfg.check_interval_secs),
@@ -2025,7 +2238,165 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
 
     let pipe_state = Arc::clone(&state);
     let pipe_yt = Arc::clone(&youtube_engine);
+    let pipe_sub = Arc::clone(&subtitle_engine);
     let pipe_result = run_pipe_server(&cfg.pipe_name, &STOP_FLAG, move |req| {
+        if let Request::ExtensionHeartbeat { browser, video_id } = &req.request {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            pipe_sub.record_heartbeat(browser.as_deref(), video_id.as_deref());
+            let settings = match pipe_state.lock() {
+                Ok(g) => g.subtitle_settings.clone(),
+                Err(_) => SubtitleSettings::default(),
+            };
+            return ResponseEnvelope::new(Response::ExtensionHeartbeatAck { settings });
+        }
+
+        if let Request::CheckItalianVideo {
+            video_id,
+            caption_tracks,
+            sample_text,
+            browser,
+        } = &req.request
+        {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            let (settings, paused) = match pipe_state.lock() {
+                Ok(g) => (
+                    g.subtitle_settings.clone(),
+                    g.paused_until(unix_now_secs()).is_some(),
+                ),
+                Err(_) => {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "internal_error".to_string(),
+                        message: "service state lock poisoned".to_string(),
+                    });
+                }
+            };
+            let result = pipe_sub.check_italian_video(
+                video_id,
+                caption_tracks,
+                sample_text.as_deref(),
+                browser.as_deref(),
+                &settings,
+                paused,
+                &pipe_yt,
+            );
+            return ResponseEnvelope::new(Response::ItalianVideoCheck(result));
+        }
+
+        if let Request::GlossItalianSentences {
+            video_id,
+            sentences,
+            context_prefix,
+            context_suffix,
+            session_seed_override,
+            prefer_content_words_override,
+            include_full_english,
+        } = &req.request
+        {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            let settings = match pipe_state.lock() {
+                Ok(g) => g.subtitle_settings.clone(),
+                Err(_) => {
+                    return ResponseEnvelope::new(Response::Error {
+                        code: "internal_error".to_string(),
+                        message: "service state lock poisoned".to_string(),
+                    });
+                }
+            };
+            let yt_for_tr = Arc::clone(&pipe_yt);
+            let translator: Option<ContextualTranslator> = yt_for_tr.is_opus_mt_available().then(
+                || -> ContextualTranslator {
+                    Arc::new(move |sentence: &str| yt_for_tr.translate_it_to_en(sentence))
+                },
+            );
+            let seed = session_seed_override.unwrap_or(settings.session_seed);
+            let glossed = pipe_sub.gloss_sentences(
+                video_id,
+                sentences,
+                context_prefix,
+                context_suffix,
+                &settings,
+                *session_seed_override,
+                *prefer_content_words_override,
+                *include_full_english,
+                translator.as_ref(),
+            );
+            return ResponseEnvelope::new(Response::ItalianSentencesGlossed {
+                video_id: video_id.clone(),
+                session_seed: seed,
+                sentences: glossed,
+            });
+        }
+
+        if let Request::GlossWordInContext {
+            video_id: _,
+            sentence_index: _,
+            sentence_text,
+            char_start,
+            char_end,
+            context_before,
+            context_after,
+        } = &req.request
+        {
+            if req.version != IPC_PROTOCOL_VERSION {
+                return ResponseEnvelope::new(Response::Error {
+                    code: "version_mismatch".to_string(),
+                    message: format!(
+                        "expected protocol version {IPC_PROTOCOL_VERSION}, got {}",
+                        req.version
+                    ),
+                });
+            }
+            let use_ctx_ai = pipe_state
+                .lock()
+                .map(|g| g.subtitle_settings.contextual_ai_translation)
+                .unwrap_or(true);
+            let yt_for_tr = Arc::clone(&pipe_yt);
+            let translator: Option<ContextualTranslator> = yt_for_tr.is_opus_mt_available().then(
+                || -> ContextualTranslator {
+                    Arc::new(move |sentence: &str| yt_for_tr.translate_it_to_en(sentence))
+                },
+            );
+            return match pipe_sub.gloss_clicked_word(
+                sentence_text,
+                *char_start,
+                *char_end,
+                context_before,
+                context_after,
+                use_ctx_ai,
+                translator.as_ref(),
+            ) {
+                Ok(span) => ResponseEnvelope::new(Response::WordGlossed(span)),
+                Err(msg) => ResponseEnvelope::new(Response::Error {
+                    code: "gloss_failed".to_string(),
+                    message: msg,
+                }),
+            };
+        }
+
         if let Request::EvaluateYoutubeVideo { video_id } = &req.request {
             if req.version != IPC_PROTOCOL_VERSION {
                 return ResponseEnvelope::new(Response::Error {
@@ -2042,6 +2413,8 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
                     let paused = guard.paused_until(unix_now_secs()).is_some();
                     if paused {
                         Some("paused")
+                    } else if guard.no_youtube_blocking {
+                        Some("disabled_by_profile")
                     } else if !guard.config.youtube_guard_enabled {
                         Some("disabled")
                     } else {
@@ -2061,6 +2434,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
                         video_id: video_id.clone(),
                         block: false,
                         reason: reason.to_string(),
+                        detected_language: None,
                         final_prob_bps: None,
                         title: None,
                         channel_name: None,
@@ -2119,7 +2493,14 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
             Ok(mut guard) => {
                 let yt_snap = matches!(req.request, Request::Status)
                     .then(|| pipe_yt.snapshot(guard.config.youtube_guard_enabled));
-                guard.handle_request(req, yt_snap.as_ref())
+                let sub_status = matches!(req.request, Request::Status | Request::GetSubtitleStatus)
+                    .then(|| {
+                        pipe_sub.runtime_status(
+                            guard.subtitle_settings.clone(),
+                            pipe_yt.is_opus_mt_available(),
+                        )
+                    });
+                guard.handle_request(req, yt_snap.as_ref(), sub_status)
             }
             Err(_) => ResponseEnvelope::new(Response::Error {
                 code: "internal_error".to_string(),

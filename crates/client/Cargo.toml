@@ -8,8 +8,13 @@ license.workspace = true
 name = "guard-client"
 path = "src/main.rs"
 
+[[bin]]
+name = "guard-ext-host"
+path = "src/ext_host.rs"
+
 [dependencies]
 shared.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]

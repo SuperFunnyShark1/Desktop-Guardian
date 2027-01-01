@@ -5,11 +5,17 @@ use std::path::PathBuf;
 
 use shared::challenge::ProtectedAction;
 use shared::domain::{generate_tld_variants, preset_domains};
+use shared::ext_install::{
+    resolve_ext_host_exe, resolve_extension_root, BrowserKind, CHROMIUM_EXTENSION_ID,
+    NATIVE_HOST_NAME,
+};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 use shared::quote_challenge::{ChallengeStep, StepSubmission};
 use shared::schema::unix_now_secs;
+use shared::service_info::default_service_data_dir;
+use shared::subtitles::{GlossCountMode, SubtitlePreset, SubtitleSentenceInput};
 use shared::url_path::{is_hidden_default_url_path, STEAM_URL_PATH_PRESET};
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeBudgetStatus};
 
@@ -37,6 +43,31 @@ enum Command {
     YoutubeOverride(String),
     SteamOverride,
     YoutubeGuardSet(bool),
+    SubtitlesStatus,
+    SubtitlesSetEnabled(bool),
+    SubtitlesReshuffle,
+    SubtitlesConfig {
+        offset_ms: Option<i32>,
+        preset: Option<SubtitlePreset>,
+        font_size_px: Option<u16>,
+        bottom_offset_pct: Option<u8>,
+        gloss_words_per_sentence: Option<u8>,
+        gloss_percentage: Option<u8>,
+        contextual_ai: Option<bool>,
+        prefer_content_words: Option<bool>,
+        prefer_manual_it_track: Option<bool>,
+        show_full_sentence_on_hover: Option<bool>,
+    },
+    SubtitlesTestSentence {
+        sentence: String,
+        include_full_english: bool,
+    },
+    SubtitlesInstallExt {
+        dry_run: bool,
+    },
+    SubtitlesUninstallExt {
+        dry_run: bool,
+    },
     Pause(u32),
     UninstallToken,
 }
@@ -45,12 +76,116 @@ fn parse_args() -> Result<(String, Command), String> {
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut max_domains = DEFAULT_MAX_DOMAINS;
     let mut assume_yes = false;
+    let mut dry_run = false;
+    let mut sub_offset: Option<i32> = None;
+    let mut sub_preset: Option<SubtitlePreset> = None;
+    let mut sub_font_size: Option<u16> = None;
+    let mut sub_height: Option<u8> = None;
+    let mut sub_words: Option<u8> = None;
+    let mut sub_percent: Option<u8> = None;
+    let mut sub_context_ai: Option<bool> = None;
+    let mut sub_content_words: Option<bool> = None;
+    let mut sub_manual_track: Option<bool> = None;
+    let mut sub_hover: Option<bool> = None;
+    let mut sub_full_en = false;
     let mut positional = Vec::new();
+
+    let parse_on_off = |flag: &str, v: &str| -> Result<bool, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => Ok(true),
+            "off" | "false" | "0" | "no" => Ok(false),
+            _ => Err(format!("{flag} expects on|off")),
+        }
+    };
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--yes" | "-y" => assume_yes = true,
+            "--dry-run" => dry_run = true,
+            "--full-en" => sub_full_en = true,
+            "--offset" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--offset requires milliseconds (-3000..=3000)".to_string())?;
+                sub_offset = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| "--offset must be an integer (ms)".to_string())?,
+                );
+            }
+            "--preset" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--preset requires default|high-contrast|cinema".to_string())?;
+                sub_preset = Some(match val.trim().to_ascii_lowercase().as_str() {
+                    "default" | "clean" | "default_clean" => SubtitlePreset::DefaultClean,
+                    "high-contrast" | "high_contrast" | "study" => {
+                        SubtitlePreset::HighContrastStudy
+                    }
+                    "cinema" | "soft" | "cinema_soft" => SubtitlePreset::CinemaSoft,
+                    _ => return Err("--preset must be default, high-contrast, or cinema".to_string()),
+                });
+            }
+            "--font-size" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--font-size requires px (14..=56)".to_string())?;
+                sub_font_size = Some(
+                    val.parse::<u16>()
+                        .map_err(|_| "--font-size must be a positive integer".to_string())?,
+                );
+            }
+            "--height" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--height requires percent from bottom (0..=85)".to_string())?;
+                sub_height = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| "--height must be 0..=85".to_string())?,
+                );
+            }
+            "--words" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--words requires count (1..=10)".to_string())?;
+                sub_words = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| "--words must be 1..=10".to_string())?,
+                );
+            }
+            "--percent" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--percent requires percentage (5..=100)".to_string())?;
+                sub_percent = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| "--percent must be 5..=100".to_string())?,
+                );
+            }
+            "--context-ai" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--context-ai requires on|off".to_string())?;
+                sub_context_ai = Some(parse_on_off("--context-ai", &val)?);
+            }
+            "--content-words" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--content-words requires on|off".to_string())?;
+                sub_content_words = Some(parse_on_off("--content-words", &val)?);
+            }
+            "--manual-track" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--manual-track requires on|off".to_string())?;
+                sub_manual_track = Some(parse_on_off("--manual-track", &val)?);
+            }
+            "--hover" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--hover requires on|off".to_string())?;
+                sub_hover = Some(parse_on_off("--hover", &val)?);
+            }
             "--pipe" => {
                 let val = args
                     .next()
@@ -178,6 +313,47 @@ fn parse_args() -> Result<(String, Command), String> {
                 other => return Err(format!("unknown youtube-guard subcommand: {other}")),
             }
         }
+        "subtitles" => {
+            if positional.len() < 2 {
+                return Err(
+                    "usage: guard-client subtitles <status|enable|disable|reshuffle|config|test-sentence|install-ext|uninstall-ext>"
+                        .to_string(),
+                );
+            }
+            match positional[1].as_str() {
+                "status" => Command::SubtitlesStatus,
+                "enable" => Command::SubtitlesSetEnabled(true),
+                "disable" => Command::SubtitlesSetEnabled(false),
+                "reshuffle" => Command::SubtitlesReshuffle,
+                "config" => Command::SubtitlesConfig {
+                    offset_ms: sub_offset,
+                    preset: sub_preset,
+                    font_size_px: sub_font_size,
+                    bottom_offset_pct: sub_height,
+                    gloss_words_per_sentence: sub_words,
+                    gloss_percentage: sub_percent,
+                    contextual_ai: sub_context_ai,
+                    prefer_content_words: sub_content_words,
+                    prefer_manual_it_track: sub_manual_track,
+                    show_full_sentence_on_hover: sub_hover,
+                },
+                "test-sentence" => {
+                    if positional.len() < 3 {
+                        return Err(
+                            "usage: guard-client subtitles test-sentence \"<italian sentence>\" [--full-en]"
+                                .to_string(),
+                        );
+                    }
+                    Command::SubtitlesTestSentence {
+                        sentence: positional[2..].join(" "),
+                        include_full_english: sub_full_en,
+                    }
+                }
+                "install-ext" => Command::SubtitlesInstallExt { dry_run },
+                "uninstall-ext" => Command::SubtitlesUninstallExt { dry_run },
+                other => return Err(format!("unknown subtitles subcommand: {other}")),
+            }
+        }
         "pause" => {
             if positional.len() != 2 {
                 return Err("usage: guard-client pause <minutes>".to_string());
@@ -214,6 +390,11 @@ fn print_usage() {
     println!("  guard-client [--pipe <name>] youtube-override <url-or-video-id>");
     println!("  guard-client [--pipe <name>] steam-override");
     println!("  guard-client [--pipe <name>] youtube-guard <enable|disable>");
+    println!("  guard-client [--pipe <name>] subtitles status");
+    println!("  guard-client [--pipe <name>] subtitles <enable|disable|reshuffle>");
+    println!("  guard-client [--pipe <name>] subtitles config [--offset <ms>] [--height <0..85>] [--words <1..10> | --percent <5..100>] [--context-ai on|off] [--preset default|high-contrast|cinema] [--font-size <px>] [--content-words on|off] [--manual-track on|off] [--hover on|off]");
+    println!("  guard-client [--pipe <name>] subtitles test-sentence \"<italian sentence>\" [--full-en]");
+    println!("  guard-client [--pipe <name>] subtitles <install-ext|uninstall-ext> [--dry-run]");
     println!("  guard-client [--pipe <name>] pause <minutes>");
     println!("  guard-client [--pipe <name>] uninstall-token");
 }
@@ -921,6 +1102,291 @@ fn main() {
                     Response::Error { code, message } => Err(format!("[{code}] {message}")),
                     other => Err(format!("unexpected response: {other:?}")),
                 })
+        }
+        Command::SubtitlesStatus => {
+            call_pipe(&pipe_name, Request::GetSubtitleStatus).map(|resp| match resp {
+                Response::SubtitleStatus(st) => {
+                    println!("Italian Learning Subtitles");
+                    println!("  Enabled:           {}", st.settings.enabled);
+                    println!("  Preset:            {}", st.settings.preset.display_name());
+                    println!("  Timing offset:     {} ms", st.settings.timing_offset_ms);
+                    println!("  Height (bottom):   {}%", st.settings.bottom_offset_pct);
+                    println!(
+                        "  Words to gloss:    {} ({})",
+                        st.settings.gloss_count_mode.display_name(),
+                        match st.settings.gloss_count_mode {
+                            GlossCountMode::FixedCount => format!("{} word(s)", st.settings.gloss_words_per_sentence),
+                            GlossCountMode::Percentage => format!("{}% of phrase", st.settings.gloss_percentage),
+                        }
+                    );
+                    println!("  Context AI (±2):   {}", st.settings.contextual_ai_translation);
+                    println!(
+                        "  Cue window:        {}..{} ms (max {} chars/line)",
+                        st.settings.min_cue_duration_ms,
+                        st.settings.max_cue_duration_ms,
+                        st.settings.max_chars_per_line
+                    );
+                    println!("  Prefer manual IT:  {}", st.settings.prefer_manual_it_track);
+                    println!("  Prefer content:    {}", st.settings.prefer_content_words);
+                    println!("  Hover full EN:     {}", st.settings.show_full_sentence_on_hover);
+                    println!("  Session seed:      {}", st.settings.session_seed);
+                    println!(
+                        "  Lexicon SQLite:    loaded={} (lemmas={}, forms={})",
+                        st.lexicon_loaded, st.lexicon_lemmas, st.lexicon_forms
+                    );
+                    println!("  Opus-MT it_en:     available={}", st.opus_mt_available);
+                    println!(
+                        "  Gloss cache:       entries={}, hits={}, misses={}",
+                        st.cache_entries, st.cache_hits, st.cache_misses
+                    );
+                    if let Some(vid) = &st.last_video_id {
+                        println!(
+                            "  Last video:        {} ({})",
+                            vid,
+                            st.last_video_status.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    #[cfg(windows)]
+                    {
+                        println!("  Browser Extension Status (Native Host: {NATIVE_HOST_NAME}):");
+                        let browsers = shared::ext_install::win_ext::detect_browser_extension_statuses(
+                            st.last_extension_heartbeat_at,
+                            st.last_extension_browser.as_deref(),
+                            unix_now_secs(),
+                        );
+                        for b in browsers {
+                            println!(
+                                "    - {:16} {} [{}]",
+                                b.browser.display_name(),
+                                b.status_label,
+                                b.extensions_url
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::SubtitlesSetEnabled(enabled) => {
+            call_pipe(&pipe_name, Request::GetSubtitleStatus).and_then(|resp| match resp {
+                Response::SubtitleStatus(st) => {
+                    let mut next = st.settings;
+                    next.enabled = enabled;
+                    call_pipe(&pipe_name, Request::UpdateSubtitleSettings { settings: next }).map(
+                        |r| match r {
+                            Response::SubtitleSettingsUpdated { settings } => {
+                                println!(
+                                    "Italian Learning Subtitles {}.",
+                                    if settings.enabled { "ENABLED" } else { "DISABLED" }
+                                );
+                                Ok(())
+                            }
+                            Response::Error { code, message } => {
+                                Err(format!("[{code}] {message}"))
+                            }
+                            other => Err(format!("unexpected response: {other:?}")),
+                        },
+                    )
+                }
+                Response::Error { code, message } => Ok(Err(format!("[{code}] {message}"))),
+                other => Ok(Err(format!("unexpected response: {other:?}"))),
+            })
+        }
+        Command::SubtitlesReshuffle => {
+            call_pipe(&pipe_name, Request::ReshuffleSubtitleSeed).map(|resp| match resp {
+                Response::SubtitleSettingsUpdated { settings } => {
+                    println!(
+                        "Reshuffled Italian subtitle word seed -> {}",
+                        settings.session_seed
+                    );
+                    Ok(())
+                }
+                Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            })
+        }
+        Command::SubtitlesConfig {
+            offset_ms,
+            preset,
+            font_size_px,
+            bottom_offset_pct,
+            gloss_words_per_sentence,
+            gloss_percentage,
+            contextual_ai,
+            prefer_content_words,
+            prefer_manual_it_track,
+            show_full_sentence_on_hover,
+        } => call_pipe(&pipe_name, Request::GetSubtitleStatus).and_then(|resp| match resp {
+            Response::SubtitleStatus(st) => {
+                let mut next = st.settings;
+                if let Some(p) = preset {
+                    next.apply_preset_visuals(p);
+                }
+                if let Some(o) = offset_ms {
+                    next.timing_offset_ms = o;
+                }
+                if let Some(sz) = font_size_px {
+                    next.font_size_px = sz;
+                    next.preset = SubtitlePreset::Custom;
+                }
+                if let Some(h) = bottom_offset_pct {
+                    next.bottom_offset_pct = h;
+                }
+                if let Some(w) = gloss_words_per_sentence {
+                    next.gloss_count_mode = GlossCountMode::FixedCount;
+                    next.gloss_words_per_sentence = w;
+                }
+                if let Some(pct) = gloss_percentage {
+                    next.gloss_count_mode = GlossCountMode::Percentage;
+                    next.gloss_percentage = pct;
+                }
+                if let Some(ai) = contextual_ai {
+                    next.contextual_ai_translation = ai;
+                }
+                if let Some(cw) = prefer_content_words {
+                    next.prefer_content_words = cw;
+                }
+                if let Some(mt) = prefer_manual_it_track {
+                    next.prefer_manual_it_track = mt;
+                }
+                if let Some(hv) = show_full_sentence_on_hover {
+                    next.show_full_sentence_on_hover = hv;
+                }
+                next.normalize();
+                call_pipe(&pipe_name, Request::UpdateSubtitleSettings { settings: next }).map(
+                    |r| match r {
+                        Response::SubtitleSettingsUpdated { settings } => {
+                            println!(
+                                "Updated subtitle settings (preset={}, offset={}ms, height={}%, mode={}, words={}, pct={}%, context_ai={}, font={}px).",
+                                settings.preset.display_name(),
+                                settings.timing_offset_ms,
+                                settings.bottom_offset_pct,
+                                settings.gloss_count_mode.display_name(),
+                                settings.gloss_words_per_sentence,
+                                settings.gloss_percentage,
+                                settings.contextual_ai_translation,
+                                settings.font_size_px,
+                            );
+                            Ok(())
+                        }
+                        Response::Error { code, message } => Err(format!("[{code}] {message}")),
+                        other => Err(format!("unexpected response: {other:?}")),
+                    },
+                )
+            }
+            Response::Error { code, message } => Ok(Err(format!("[{code}] {message}"))),
+            other => Ok(Err(format!("unexpected response: {other:?}"))),
+        }),
+        Command::SubtitlesTestSentence {
+            sentence,
+            include_full_english,
+        } => call_pipe(
+            &pipe_name,
+            Request::GlossItalianSentences {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                sentences: vec![SubtitleSentenceInput {
+                    sentence_index: 0,
+                    text: sentence,
+                }],
+                context_prefix: Vec::new(),
+                context_suffix: Vec::new(),
+                session_seed_override: None,
+                prefer_content_words_override: None,
+                include_full_english,
+            },
+        )
+        .map(|resp| match resp {
+            Response::ItalianSentencesGlossed { sentences, .. } => {
+                for s in sentences {
+                    println!("Rendered: {}", s.rendered_text);
+                    println!(
+                        "  Word:   {} -> ({})  [lemma={}, source={}]",
+                        s.chosen_word.as_deref().unwrap_or("<none>"),
+                        s.gloss.as_deref().unwrap_or("<none>"),
+                        s.lemma.as_deref().unwrap_or("-"),
+                        s.source
+                    );
+                    if let Some(en) = &s.full_english {
+                        println!("  Full EN: {en}");
+                    }
+                }
+                Ok(())
+            }
+            Response::Error { code, message } => Err(format!("[{code}] {message}")),
+            other => Err(format!("unexpected response: {other:?}")),
+        }),
+        Command::SubtitlesInstallExt { dry_run } => {
+            #[cfg(windows)]
+            {
+                let host_exe = resolve_ext_host_exe(None)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Desktop Guardian\guard-ext-host.exe"));
+                let ext_root = resolve_extension_root(None)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Desktop Guardian\extension"));
+                let manifest_dir = std::env::var("LOCALAPPDATA")
+                    .map(|l| PathBuf::from(l).join("DesktopGuardian").join("native-messaging"))
+                    .unwrap_or_else(|_| default_service_data_dir().join("native-messaging"));
+                let tracking = manifest_dir.join("managed-extension-install.json");
+                match shared::ext_install::win_ext::install_native_messaging_hosts(
+                    &host_exe,
+                    &ext_root,
+                    &manifest_dir,
+                    &tracking,
+                    None,
+                    dry_run,
+                ) {
+                    Ok(m) => {
+                        println!(
+                            "{} Native Messaging host '{NATIVE_HOST_NAME}' for {} browsers.",
+                            if dry_run { "[DryRun] Would register" } else { "Registered" },
+                            m.registry_keys.len()
+                        );
+                        println!("  Host executable:    {}", m.host_exe_path);
+                        println!("  Chromium unpacked:  {}", m.chromium_extension_dir);
+                        println!("  Chromium fixed ID:  {CHROMIUM_EXTENSION_ID}");
+                        println!("  Firefox folder:     {}", m.firefox_extension_dir);
+                        println!("  Next step (1-time): Open vivaldi://extensions (or edge://extensions), enable Developer mode, click 'Load unpacked', and select the Chromium folder above.");
+                        Ok(Ok(()))
+                    }
+                    Err(e) => Ok(Err(format!("failed to register Native Messaging hosts: {e}"))),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = dry_run;
+                Ok(Err("extension installation is only supported on Windows".to_string()))
+            }
+        }
+        Command::SubtitlesUninstallExt { dry_run } => {
+            #[cfg(windows)]
+            {
+                let manifest_dir = std::env::var("LOCALAPPDATA")
+                    .map(|l| PathBuf::from(l).join("DesktopGuardian").join("native-messaging"))
+                    .unwrap_or_else(|_| default_service_data_dir().join("native-messaging"));
+                let tracking = manifest_dir.join("managed-extension-install.json");
+                match shared::ext_install::win_ext::uninstall_native_messaging_hosts(
+                    &manifest_dir,
+                    &tracking,
+                    None,
+                    dry_run,
+                ) {
+                    Ok(count) => {
+                        println!(
+                            "{} {count} Desktop Guardian Native Messaging host entries (unrelated browser policies untouched).",
+                            if dry_run { "[DryRun] Would remove" } else { "Removed" }
+                        );
+                        let _ = BrowserKind::ALL;
+                        Ok(Ok(()))
+                    }
+                    Err(e) => Ok(Err(format!("failed to remove Native Messaging hosts: {e}"))),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = dry_run;
+                Ok(Err("extension uninstallation is only supported on Windows".to_string()))
+            }
         }
         Command::Pause(minutes) => obtain_unlock_token(&pipe_name, ProtectedAction::Pause { minutes })
             .and_then(|token| call_pipe(&pipe_name, Request::Pause { minutes, token }))

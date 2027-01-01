@@ -339,6 +339,8 @@ pub struct YoutubeEvalRecord {
     pub block: bool,
     pub reason: String,
     #[serde(default)]
+    pub detected_language: Option<String>,
+    #[serde(default)]
     pub final_prob_bps: Option<u16>,
     #[serde(default)]
     pub title: Option<String>,
@@ -802,6 +804,7 @@ mod tests {
             video_id: "dQw4w9WgXcQ".to_string(),
             block: true,
             reason: "model_decision".to_string(),
+            detected_language: None,
             final_prob_bps: Some(7435),
             title: None,
             channel_name: None,

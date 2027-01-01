@@ -12,6 +12,7 @@ use shared::ipc::{Request, RequestEnvelope, Response, ServiceStatus};
 use shared::list_import::{parse_import_stream, DEFAULT_MAX_DOMAINS, IMPORT_CHUNK_SIZE};
 use shared::pipe::send_request;
 use shared::quote_challenge::{ChallengeSessionView, StepSubmission};
+use shared::subtitles::{GlossedSentenceResult, SubtitleSentenceInput, SubtitleSettings};
 use shared::youtube::{parse_youtube_video_id_or_url, YoutubeEvalRecord};
 
 #[derive(Debug, Clone)]
@@ -63,6 +64,14 @@ pub enum WorkerCmd {
     },
     ActivateSteamOverride,
     EnableYoutubeGuard,
+    UpdateSubtitleSettings {
+        settings: SubtitleSettings,
+    },
+    ReshuffleSubtitleSeed,
+    TestSubtitleSentence {
+        sentence: String,
+        include_full_english: bool,
+    },
     RequestChallenge {
         action: ProtectedAction,
     },
@@ -103,6 +112,10 @@ pub enum WorkerEvent {
     YoutubeGuardToggled {
         enabled: bool,
     },
+    SubtitleSettingsSaved(SubtitleSettings),
+    SubtitleSettingsErr(String),
+    SubtitleTestDone(GlossedSentenceResult),
+    SubtitleTestErr(String),
     ChallengeSessionReady(ChallengeSessionView),
     ChallengeRequestErr(String),
     ChallengeStepRejected {
@@ -519,6 +532,73 @@ fn handle_cmd(pipe: &str, cmd: WorkerCmd) -> Vec<WorkerEvent> {
                     "Unexpected response: {other:?}"
                 ))],
                 Err((msg, _)) => vec![WorkerEvent::YoutubeCheckErr(msg)],
+            }
+        }
+        WorkerCmd::UpdateSubtitleSettings { settings } => {
+            match call_pipe(pipe, Request::UpdateSubtitleSettings { settings }) {
+                Ok(Response::SubtitleSettingsUpdated { settings }) => vec![
+                    WorkerEvent::SubtitleSettingsSaved(settings),
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::SubtitleSettingsErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::SubtitleSettingsErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::SubtitleSettingsErr(msg)],
+            }
+        }
+        WorkerCmd::ReshuffleSubtitleSeed => {
+            match call_pipe(pipe, Request::ReshuffleSubtitleSeed) {
+                Ok(Response::SubtitleSettingsUpdated { settings }) => vec![
+                    WorkerEvent::SubtitleSettingsSaved(settings),
+                    fetch_status_event(pipe),
+                ],
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::SubtitleSettingsErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::SubtitleSettingsErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::SubtitleSettingsErr(msg)],
+            }
+        }
+        WorkerCmd::TestSubtitleSentence {
+            sentence,
+            include_full_english,
+        } => {
+            match call_pipe(
+                pipe,
+                Request::GlossItalianSentences {
+                    video_id: "dQw4w9WgXcQ".to_string(),
+                    sentences: vec![SubtitleSentenceInput {
+                        sentence_index: 0,
+                        text: sentence,
+                    }],
+                    context_prefix: Vec::new(),
+                    context_suffix: Vec::new(),
+                    session_seed_override: None,
+                    prefer_content_words_override: None,
+                    include_full_english,
+                },
+            ) {
+                Ok(Response::ItalianSentencesGlossed { mut sentences, .. }) => {
+                    if let Some(first) = sentences.pop() {
+                        vec![WorkerEvent::SubtitleTestDone(first)]
+                    } else {
+                        vec![WorkerEvent::SubtitleTestErr(
+                            "No gloss result returned.".to_string(),
+                        )]
+                    }
+                }
+                Ok(Response::Error { code, message }) => {
+                    vec![WorkerEvent::SubtitleTestErr(format!("[{code}] {message}"))]
+                }
+                Ok(other) => vec![WorkerEvent::SubtitleTestErr(format!(
+                    "Unexpected response: {other:?}"
+                ))],
+                Err((msg, _)) => vec![WorkerEvent::SubtitleTestErr(msg)],
             }
         }
         WorkerCmd::AddDomains { raw, existing } => {

@@ -1,0 +1,63 @@
+{
+  "manifest_version": 3,
+  "name": "Desktop Guardian — Italian Learning Subtitles",
+  "short_name": "DG Italian Subs",
+  "version": "1.0.0",
+  "description": "Live Italian YouTube subtitles with 1 random English-glossed word per sentence, powered locally by Desktop Guardian.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "italian-subtitles@desktopguardian.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_title": "Desktop Guardian Italian Subtitles",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "128": "icon.png"
+    }
+  },
+  "icons": {
+    "128": "icon.png"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "page_hook.js"
+      ],
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ]
+    }
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

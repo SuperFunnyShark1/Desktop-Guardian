@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
-:: Desktop Guardian — One-Click Windows Installer
-:: Double-click this file to build (if needed) and install Desktop Guardian.
+:: Desktop Guardian — One-Click Windows Installer & In-Place Updater
+:: Double-click this file to install Desktop Guardian or update an existing installation.
 
-title Desktop Guardian Installer
+title Desktop Guardian Installer & Updater
 cd /d "%~dp0"
 
 :: Auto-elevate via UAC if not already running as Administrator
@@ -24,57 +24,66 @@ if not exist "%INSTALL_PS1%" (
     exit /b 1
 )
 
-:: Detect source repo vs prebuilt release zip (binaries next to install.bat)
+set "IS_PREBUILT=0"
 set "SOURCE_ARG="
-set "NEED_BUILD=0"
 if exist "%SCRIPT_DIR%guard-service.exe" (
+    set "IS_PREBUILT=1"
     set "SOURCE_ARG=-SourceDir "%SCRIPT_DIR:~0,-1%""
-) else if exist "%SCRIPT_DIR%Cargo.toml" (
-    if not exist "%SCRIPT_DIR%target\release\guard-service.exe" set "NEED_BUILD=1"
-    if not exist "%SCRIPT_DIR%target\release\guard-watchdog.exe" set "NEED_BUILD=1"
-    if not exist "%SCRIPT_DIR%target\release\guard-client.exe" set "NEED_BUILD=1"
-    if not exist "%SCRIPT_DIR%target\release\guard-tray.exe" set "NEED_BUILD=1"
-    if not exist "%SCRIPT_DIR%target\release\guard-gui.exe" set "NEED_BUILD=1"
-) else (
+) else if not exist "%SCRIPT_DIR%Cargo.toml" (
     echo [ERROR] Could not find Desktop Guardian executables or Cargo.toml in "%SCRIPT_DIR%".
     pause
     exit /b 1
 )
 
-echo ========================================================
-echo   Desktop Guardian Installer (with YouTube AI Guard)
-echo ========================================================
+echo ========================================================================
+echo   Desktop Guardian — Install / Update (automatically updates in place)
+echo ========================================================================
 echo.
-echo Choose installation mode:
-echo   [1] Standard Install (Recommended)
-echo       - Hosts, DoH, SafeSearch, Anti-Tor, Steam CEF, YouTube AI Guard
-echo   [2] Standard + Safe DNS (CleanBrowsing Adult Filter)
-echo   [3] Full Hardened Install (Safe DNS + ACL/Service Lockdown)
-echo   [4] Dry-Run Preview (No system changes)
+echo Choose installation version (everything included; keeps your settings):
+echo.
+echo   [1] User Version — Full Protection (Recommended)
+echo       - Blocks YouTube (AI + 40m/6h) + Steam (40m/6h) + Web/SafeDNS + Italian Subtitles
+echo       - Clean user build (no developer buttons or dev-skip shortcuts)
+echo.
+echo   [2] User Version — No YouTube / Steam Blocking
+echo       - Blocks Web/SafeDNS/SafeSearch/Anti-Tor + Italian Subtitles AI
+echo       - Does NOT block YouTube videos or Steam games
+echo       - Clean user build (no developer buttons or dev-skip shortcuts)
+echo.
+echo   [3] Developer Version — Full Protection + Dev Tools
+echo       - Blocks YouTube + Steam + Web/SafeDNS + Italian Subtitles
+echo       - Includes developer test tools and [DEV TEST] skip button
 echo.
 set "MODE=1"
-set /p "MODE=Enter choice [1-4] (default 1): "
+set /p "MODE=Enter choice [1-3] (default 1): "
 if "%MODE%"=="" set "MODE=1"
 
-set "INSTALL_FLAGS=-Enforce -Start -EnableSafeSearch -LaunchTray"
+set "FINAL_USER=1"
+set "INSTALL_FLAGS=-Upgrade -FinalUser -Enforce -Start -EnableSafeDns -EnableSafeSearch -LaunchTray"
 if "%MODE%"=="1" (
-    set "INSTALL_FLAGS=-Enforce -Start -EnableSafeSearch -LaunchTray"
+    set "FINAL_USER=1"
+    set "INSTALL_FLAGS=-Upgrade -FinalUser -Enforce -Start -EnableSafeDns -EnableSafeSearch -LaunchTray"
 ) else if "%MODE%"=="2" (
-    set "INSTALL_FLAGS=-Enforce -Start -EnableSafeDns -EnableSafeSearch -LaunchTray"
+    set "FINAL_USER=1"
+    set "INSTALL_FLAGS=-Upgrade -FinalUser -NoYoutubeSteamBlocking -Enforce -Start -EnableSafeDns -EnableSafeSearch -LaunchTray"
 ) else if "%MODE%"=="3" (
-    set "INSTALL_FLAGS=-Enforce -Start -EnableSafeDns -EnableSafeSearch -Harden -LaunchTray"
-) else if "%MODE%"=="4" (
-    set "INSTALL_FLAGS=-DryRun -Enforce -Start -EnableSafeSearch"
+    set "FINAL_USER=0"
+    set "INSTALL_FLAGS=-Upgrade -Enforce -Start -EnableSafeDns -EnableSafeSearch -LaunchTray"
 ) else (
     echo [ERROR] Invalid choice: %MODE%
     pause
     exit /b 1
 )
 
-:: Build release binaries if running from source and binaries are missing
-if "%NEED_BUILD%"=="1" (
+:: Always run incremental cargo build when installing/updating from source so
+:: the latest code changes are compiled before copying binaries.
+if "%IS_PREBUILT%"=="0" (
     echo.
-    echo Release binaries not found. Building Desktop Guardian...
+    if "%FINAL_USER%"=="1" (
+        echo Building latest Final User Version ^(no developer buttons or dev-skip^)...
+    ) else (
+        echo Building latest Developer Version...
+    )
     where cargo >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Rust/cargo not found on PATH.
@@ -97,7 +106,11 @@ if "%NEED_BUILD%"=="1" (
         )
     )
 
-    cargo build --release --workspace
+    if "%FINAL_USER%"=="1" (
+        cargo build --release --workspace --features shared/final-user --target-dir "%SCRIPT_DIR%target\final-user"
+    ) else (
+        cargo build --release --workspace
+    )
     if errorlevel 1 (
         echo.
         echo [ERROR] Build failed. Review the compiler output above.
@@ -114,13 +127,13 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.
 if "%EXIT_CODE%"=="0" (
-    echo ========================================================
-    echo   Desktop Guardian setup finished successfully!
-    echo ========================================================
+    echo ========================================================================
+    echo   Desktop Guardian install/update finished successfully!
+    echo ========================================================================
 ) else (
-    echo ========================================================
+    echo ========================================================================
     echo   Setup exited with error code %EXIT_CODE%.
-    echo ========================================================
+    echo ========================================================================
 )
 echo.
 pause

@@ -51,3 +51,9 @@ challenges/artworks/*.webp
 challenges/artworks/*.png
 models/supertonic3/
 scripts/.cache/
+
+# Phase 17 Italian Learning Subtitles local lexicon, caches, and generated host manifests
+subtitles/it_en_lexicon.sqlite
+subtitles/*.sqlite*
+native-host-*.json
+managed-extension-install.json

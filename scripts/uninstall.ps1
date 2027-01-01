@@ -46,6 +46,7 @@ $ServiceName = "DesktopGuardianService"
 $WatchdogName = "DesktopGuardianWatchdog"
 $TrayRunKeyPath = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"
 $TrayRunValueName = "DesktopGuardianTray"
+$NativeHostName = "com.desktopguardian.subtitles"
 $KeyPath = Join-Path $DataDir "guard.key"
 $StandDownPath = Join-Path $DataDir "stand-down.json"
 $HardenedMarkerPath = Join-Path $DataDir ".hardened"
@@ -253,15 +254,45 @@ Invoke-Step `
     }
 
 Invoke-Step `
-    -Description "Stop running guard-gui.exe / guard-tray.exe and remove HKLM Run autostart entry" `
+    -Description "Stop running guard-gui.exe / guard-tray.exe / guard-ext-host.exe and remove HKLM Run autostart entry" `
     -DisplayCommands @(
-        "Get-Process -Name 'guard-gui','guard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force",
+        "Get-Process -Name 'guard-gui','guard-tray','guard-ext-host' -ErrorAction SilentlyContinue | Stop-Process -Force",
         "Remove-ItemProperty -Path `"$TrayRunKeyPath`" -Name `"$TrayRunValueName`" -ErrorAction SilentlyContinue"
     ) `
     -Action {
-        Get-Process -Name "guard-gui", "guard-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "guard-gui", "guard-tray", "guard-ext-host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
         Remove-ItemProperty -Path $TrayRunKeyPath -Name $TrayRunValueName -ErrorAction SilentlyContinue
+    }
+
+$NativeHostRegPaths = @(
+    "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\$NativeHostName",
+    "HKLM:\SOFTWARE\Vivaldi\NativeMessagingHosts\$NativeHostName",
+    "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\$NativeHostName",
+    "HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\$NativeHostName",
+    "HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\$NativeHostName",
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$NativeHostName",
+    "HKCU:\Software\Vivaldi\NativeMessagingHosts\$NativeHostName",
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$NativeHostName",
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$NativeHostName",
+    "HKCU:\Software\Mozilla\NativeMessagingHosts\$NativeHostName"
+)
+$UserNativeDir = Join-Path $env:LOCALAPPDATA "DesktopGuardian\native-messaging"
+Invoke-Step `
+    -Description "Remove Desktop Guardian Native Messaging host registrations ($NativeHostName) without touching unrelated browser extensions" `
+    -DisplayCommands @(
+        "Remove-Item -Recurse -Force NativeMessagingHosts\$NativeHostName under HKLM and HKCU for Chrome, Vivaldi, Edge, Brave, Firefox",
+        "Remove user-level native-messaging manifests under `"$UserNativeDir`" (if present)"
+    ) `
+    -Action {
+        foreach ($rp in $NativeHostRegPaths) {
+            if (Test-Path -LiteralPath $rp) {
+                Remove-Item -Recurse -Force -LiteralPath $rp -ErrorAction SilentlyContinue
+            }
+        }
+        if (Test-Path -LiteralPath $UserNativeDir) {
+            Remove-Item -Recurse -Force -LiteralPath $UserNativeDir -ErrorAction SilentlyContinue
+        }
     }
 
 Invoke-Step `

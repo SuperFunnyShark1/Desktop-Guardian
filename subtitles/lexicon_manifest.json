@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "file": "it_en_lexicon.sqlite",
+  "size_bytes": 27000832,
+  "sha256": "40d15de8b90726364b30ace79d4796e14a3ec7da06d7ae37b798d627fc1cab1d",
+  "lemma_count": 114508,
+  "form_count": 373852,
+  "source": "Kaikki.org English Wiktionary Italian extract",
+  "source_url": "https://kaikki.org/dictionary/Italian/kaikki.org-dictionary-Italian.jsonl.gz",
+  "license": "CC BY-SA 4.0 / GFDL",
+  "attribution": "Data extracted from Wiktionary via Kaikki.org (wiktextract by Tatu Ylonen)."
+}

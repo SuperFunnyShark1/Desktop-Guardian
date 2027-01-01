@@ -14,6 +14,7 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 - **System tray launcher & Steam-inspired dark dashboard:** Ultra-light `guard-tray.exe` stays in the taskbar (`HKLM\...\Run`). Left-click launches or focuses `guard-gui.exe` (dark sidebar dashboard with Overview, Add Domain, Blocked Sites, Pause, Uninstall, and an anti-copy-paste Challenge view). Right-click opens a tiny 2-item menu (`Open Desktop Guardian`, `Quit Tray`).
 - **Steam watcher:** Detects `steam.exe` through a pluggable `SteamPolicyCheck` hook without inventing undocumented `localconfig.vdf` keys.
 - **YouTube AI Productivity Guard (CatGuard):** Directly links `catguard_core` (`onnx` + `sqlite-cache`) inside `guard-service.exe` using `MobileNetV3-Small` (`thumbnail_cnn.onnx`), `all-MiniLM-L6-v2` (`text_encoder.onnx`), `rules.toml`, and a 7-day SQLite channel score cache. Whenever a YouTube video opens in a supported browser, `guard-tray.exe` sends the 11-char video ID to the AI pipeline; unproductive videos trigger progressive blocking (**Browser Back** → **Ctrl+W tab close** → `WM_CLOSE` fallback).
+- **Italian Learning Subtitles (Phase 17):** Detects Italian YouTube videos via `guard-service.exe` (`lingua` on metadata + caption-text fallback for neutral/short titles), replaces YouTube's default captions inside `.html5-video-player` with a customizable overlay, segments rolling ASR/manual captions into clean sentences, and deterministically glosses **1 random word per sentence** in parentheses (e.g., `Ho dimenticato le chiavi (keys) sul tavolo.`) using a 100% offline Kaikki/Wiktionary SQLite lexicon (`114k+` lemmas, `373k+` inflected forms) + contextual homograph rules + lazy `Opus-MT` `it_en` fallback over Native Messaging (`guard-ext-host.exe` → Named Pipe, zero open TCP ports).
 
 ## Architecture
 
@@ -21,7 +22,8 @@ Lightweight, tamper-resistant website blocker and Steam watcher for Windows 11, 
 | --- | --- | --- |
 | `guard-service.exe` | Enforces `hosts`, DoH policies, integrity loop, Steam watcher, CatGuard YouTube AI pipeline, and Named Pipe IPC server | `LocalSystem` Windows Service |
 | `guard-watchdog.exe` | Monitors `DesktopGuardianService` and restarts it unless an HMAC-signed stand-down state is active | `LocalSystem` Windows Service |
-| `guard-client.exe` | Lightweight CLI for `status`, `add`, `import-list`, `remove`, `keywords`, `add-keyword`, `remove-keyword`, `url-block`, `youtube-check`, `youtube-guard`, `pause`, and `uninstall-token` | Standard / interactive user |
+| `guard-client.exe` | Lightweight CLI for `status`, `add`, `import-list`, `remove`, `keywords`, `add-keyword`, `remove-keyword`, `url-block`, `youtube-check`, `youtube-guard`, `subtitles`, `pause`, and `uninstall-token` | Standard / interactive user |
+| `guard-ext-host.exe` | Minimal Native Messaging stdio-to-Named-Pipe bridge (`com.desktopguardian.subtitles`) for the Italian Learning Subtitles browser extension | Spawned by browser on demand |
 | `guard-tray.exe` | Ultra-light taskbar launcher + Session 1 UIA browser keyword & YouTube video watcher (no `WH_KEYBOARD_LL`; left-click opens `guard-gui.exe`, right-click 2-item menu) | Interactive user (HKLM Run) |
 | `guard-gui.exe` | On-demand Steam-inspired dark dashboard (`eframe`/`egui` `glow`, exits on close) | Interactive user (on demand) |
 
@@ -57,11 +59,10 @@ Double-click **`install.bat`** in the repository root (or inside an extracted re
 
 1. Automatically requests Administrator elevation (UAC).
 2. If running from source and release executables are missing, loads Visual Studio Build Tools (`vcvars64.bat` via `vswhere.exe`) and runs `cargo build --release --workspace`.
-3. Prompts you to pick an install profile:
-   - `[1]` **Standard Install** *(default)* — `-Enforce -Start -EnableSafeSearch -LaunchTray`
-   - `[2]` **Standard + Safe DNS** — adds `-EnableSafeDns` (CleanBrowsing Adult Filter)
-   - `[3]` **Full Hardened Install** — adds `-EnableSafeDns -Harden` (read **Emergency Recovery** first)
-   - `[4]` **Dry-Run Preview** — shows commands without modifying your PC
+3. Prompts you to pick one of 3 simple installation versions (automatically upgrades any existing installation in place while preserving your settings and keys):
+   - `[1]` **User Version — Full Protection** *(default, recommended)* — blocks YouTube (AI + 40m/6h), Steam (40m/6h), Web/SafeDNS/SafeSearch/Anti-Tor + Italian Subtitles; clean user build (no dev buttons or dev-skip)
+   - `[2]` **User Version — No YouTube / Steam Blocking** — blocks Web/SafeDNS/SafeSearch/Anti-Tor + keeps Italian Subtitles AI active, without blocking YouTube or Steam; clean user build
+   - `[3]` **Developer Version — Full Protection + Dev Tools** — same full protection as `[1]`, plus `[DEV TEST]` skip button and developer testing tools
 4. Copies binaries, `catguard_bundle/`, and the full official Microsoft `onnxruntime.dll` v1.20.1 (downloaded with SHA-256 verification if not already present locally), starts both services, and launches `guard-tray.exe`.
 
 ## Quick Install on Any Windows 11 PC
@@ -204,6 +205,24 @@ Manage or test YouTube AI Guard from the **YouTube AI** sidebar page in `guard-g
 & "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-check "https://www.youtube.com/watch?v=aircAruvnKk"
 & "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-guard enable
 & "C:\Program Files\Desktop Guardian\guard-client.exe" youtube-guard disable   # requires challenge
+```
+
+### Italian Learning Subtitles & Custom YouTube Caption Engine (Phase 17)
+
+Desktop Guardian includes a 100% local Italian learning subtitle engine (`extension/`, `subtitles/`, `guard-ext-host.exe`, and `guard-service.exe`):
+
+1. **Italian detection + smart fallback:** Reuses `guard-service.exe`'s `lingua` detector (`allow_languages: ["it"]`) on YouTube metadata, plus a caption-text `lingua` fallback for videos with short/neutral titles (e.g., `"Roma 2026"`, `"Vlog #14"`). Non-Italian videos stay completely untouched.
+2. **Configurable multi-word / percentage glossing & click-to-translate:** Segments manual `it` (preferred) or rolling `a.it` ASR captions into clean sentences, skips sound tags (`[Musica]`), numbers, and URLs, handles Italian elisions cleanly (`l'acqua` → `l'acqua (water)`, `dell'amico`, `c'è`), lets you pick a fixed word count (`1–10`) or percentage (`5%–100%`) of randomly glossed words per phrase, locks selections per `(video_id, sentence_index, session_seed)`, and lets you **click any Italian word** in the subtitle to toggle its contextual English translation on demand.
+3. **±2-sentence contextual AI translation + offline IT→EN lexicon:** Uses Desktop Guardian's local `Opus-MT` `it_en` ONNX model (`catguard_pipeline/bundle/translation/it_en/`) to translate each sentence inside a **±2 surrounding-sentence context window** (`2 backward + current + 2 forward`) and aligns/extracts the contextually accurate English word using the offline Kaikki/Wiktionary SQLite lexicon (`114,508` lemmas, `373,852` forms, CC BY-SA 4.0 / GFDL) — showing only the glossed word(s) inline.
+4. **Custom YouTube overlay, height control & live settings:** Mounts safely inside `.html5-video-player` via DOM text nodes (never `innerHTML`), working in normal view, theater mode, fullscreen, miniplayer, playback speed changes, seeking, and YouTube SPA navigation. Adjust **vertical height from bottom (`0%–85%`)**, timing offset (`-3000..+3000 ms`, hotkeys `[` / `]`), words/percentage count, cue duration, typography, colors, and presets in `guard-gui.exe` → **Italian Subtitles** or directly from the extension popup (no quote challenge required).
+5. **App-managed Native Messaging & extension setup:** `scripts/install.ps1` and `guard-gui.exe` automatically register `com.desktopguardian.subtitles` for Vivaldi, Chrome, Edge, Brave, and Firefox. Because consumer Windows 11 Chromium builds block unsigned silent force-installs, load `C:\Program Files\Desktop Guardian\extension\chromium` once via **Load unpacked** (its fixed extension ID `fcbpmnpdhcfphpnmhimeflbccoagfhjj` connects immediately). `scripts/uninstall.ps1` cleanly removes only Desktop Guardian's Native Messaging entries.
+
+```powershell
+& "C:\Program Files\Desktop Guardian\guard-client.exe" subtitles status
+& "C:\Program Files\Desktop Guardian\guard-client.exe" subtitles test-sentence "Ho dimenticato le chiavi sul tavolo."
+& "C:\Program Files\Desktop Guardian\guard-client.exe" subtitles config --offset -100 --preset high-contrast
+& "C:\Program Files\Desktop Guardian\guard-client.exe" subtitles reshuffle
+& "C:\Program Files\Desktop Guardian\guard-client.exe" subtitles install-ext
 ```
 
 ## Everyday Usage

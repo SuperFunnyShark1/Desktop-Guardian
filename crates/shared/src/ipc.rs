@@ -6,6 +6,10 @@ use crate::challenge::{ChallengePrompt, ProtectedAction};
 use crate::quote_challenge::{ChallengeSessionView, StepSubmission};
 use crate::schema::unix_now_secs;
 use crate::steam_budget::SteamBudgetStatus;
+use crate::subtitles::{
+    CaptionTrackMeta, CheckItalianVideoResult, GlossedSentenceResult, GlossedWordSpan,
+    SubtitleRuntimeStatus, SubtitleSentenceInput, SubtitleSettings,
+};
 use crate::youtube::{YoutubeBudgetStatus, YoutubeEvalRecord};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\DesktopGuardian";
@@ -85,6 +89,51 @@ pub enum Request {
         enabled: bool,
         #[serde(default)]
         token: Option<String>,
+    },
+    GetSubtitleStatus,
+    UpdateSubtitleSettings {
+        settings: SubtitleSettings,
+    },
+    ReshuffleSubtitleSeed,
+    CheckItalianVideo {
+        video_id: String,
+        #[serde(default)]
+        caption_tracks: Vec<CaptionTrackMeta>,
+        #[serde(default)]
+        sample_text: Option<String>,
+        #[serde(default)]
+        browser: Option<String>,
+    },
+    GlossItalianSentences {
+        video_id: String,
+        sentences: Vec<SubtitleSentenceInput>,
+        #[serde(default)]
+        context_prefix: Vec<String>,
+        #[serde(default)]
+        context_suffix: Vec<String>,
+        #[serde(default)]
+        session_seed_override: Option<u64>,
+        #[serde(default)]
+        prefer_content_words_override: Option<bool>,
+        #[serde(default)]
+        include_full_english: bool,
+    },
+    GlossWordInContext {
+        video_id: String,
+        sentence_index: u32,
+        sentence_text: String,
+        char_start: u32,
+        char_end: u32,
+        #[serde(default)]
+        context_before: Vec<String>,
+        #[serde(default)]
+        context_after: Vec<String>,
+    },
+    ExtensionHeartbeat {
+        #[serde(default)]
+        browser: Option<String>,
+        #[serde(default)]
+        video_id: Option<String>,
     },
 }
 
@@ -169,6 +218,8 @@ pub struct ServiceStatus {
     pub youtube_budget: YoutubeBudgetStatus,
     #[serde(default)]
     pub steam_budget: SteamBudgetStatus,
+    #[serde(default)]
+    pub subtitle_status: SubtitleRuntimeStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +289,20 @@ pub enum Response {
     },
     YoutubeGuardUpdated {
         enabled: bool,
+    },
+    SubtitleStatus(SubtitleRuntimeStatus),
+    SubtitleSettingsUpdated {
+        settings: SubtitleSettings,
+    },
+    ItalianVideoCheck(CheckItalianVideoResult),
+    ItalianSentencesGlossed {
+        video_id: String,
+        session_seed: u64,
+        sentences: Vec<GlossedSentenceResult>,
+    },
+    WordGlossed(GlossedWordSpan),
+    ExtensionHeartbeatAck {
+        settings: SubtitleSettings,
     },
     Error {
         code: String,
@@ -352,5 +417,26 @@ mod tests {
         let issued2 = store.issue(action.clone());
         assert!(store.consume(&issued2.token, &action).is_ok());
         assert!(store.consume(&issued2.token, &action).is_err());
+    }
+
+    #[test]
+    fn subtitle_response_variants_round_trip_without_tag_collision() {
+        let check = ResponseEnvelope::new(Response::ItalianVideoCheck(CheckItalianVideoResult {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            is_italian: true,
+            video_status: crate::subtitles::ItalianVideoStatus::Active {
+                source: "catguard_metadata".to_string(),
+            },
+            detected_language: Some("it".to_string()),
+            settings: SubtitleSettings::default(),
+        }));
+        let json = serde_json::to_string(&check).unwrap();
+        let parsed: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.response, check.response);
+
+        let st = ResponseEnvelope::new(Response::SubtitleStatus(SubtitleRuntimeStatus::default()));
+        let st_json = serde_json::to_string(&st).unwrap();
+        let st_parsed: ResponseEnvelope = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(st_parsed.response, st.response);
     }
 }

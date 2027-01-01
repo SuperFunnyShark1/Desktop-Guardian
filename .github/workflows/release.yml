@@ -25,11 +25,13 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+      - name: Run unit tests (dev + final-user)
+        run: |
+          cargo test --workspace --locked --target x86_64-pc-windows-msvc
+          cargo test --workspace --locked --features shared/final-user --target x86_64-pc-windows-msvc
 
-      - name: Build release binaries
-        run: cargo build --release --workspace --locked --target x86_64-pc-windows-msvc
+      - name: Build Final User release binaries
+        run: cargo build --release --workspace --locked --features shared/final-user --target x86_64-pc-windows-msvc
 
       - name: Package release zip and generate SHA-256 checksums
         shell: pwsh
@@ -39,7 +41,7 @@ jobs:
           if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          $bins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-tray.exe", "guard-gui.exe")
+          $bins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-ext-host.exe", "guard-tray.exe", "guard-gui.exe")
           $srcDir = "target/x86_64-pc-windows-msvc/release"
           foreach ($bin in $bins) {
             Copy-Item -Force -LiteralPath (Join-Path $srcDir $bin) -Destination (Join-Path $stageDir $bin)
@@ -47,6 +49,18 @@ jobs:
 
           Copy-Item -Recurse -Force -LiteralPath "scripts" -Destination (Join-Path $stageDir "scripts")
           Copy-Item -Recurse -Force -LiteralPath "challenges" -Destination (Join-Path $stageDir "challenges")
+          if (Test-Path -LiteralPath "extension") {
+            Copy-Item -Recurse -Force -LiteralPath "extension" -Destination (Join-Path $stageDir "extension")
+          }
+          if (Test-Path -LiteralPath "subtitles") {
+            New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "subtitles") | Out-Null
+            foreach ($sf in @("lexicon_manifest.json", "README.md")) {
+              $sp = Join-Path "subtitles" $sf
+              if (Test-Path -LiteralPath $sp) {
+                Copy-Item -Force -LiteralPath $sp -Destination (Join-Path $stageDir "subtitles\$sf")
+              }
+            }
+          }
           Copy-Item -Force -LiteralPath "install.bat" -Destination (Join-Path $stageDir "install.bat")
           Copy-Item -Force -LiteralPath "README.md" -Destination (Join-Path $stageDir "README.md")
           if (Test-Path -LiteralPath "catguard_pipeline/bundle") {

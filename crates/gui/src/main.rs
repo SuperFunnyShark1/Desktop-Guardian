@@ -5,6 +5,7 @@ mod audio_player;
 mod ipc_worker;
 mod stt_audio;
 mod stt_worker;
+mod subtitles_ui;
 mod theme;
 
 use std::path::PathBuf;
@@ -46,6 +47,7 @@ enum Page {
     UrlPaths,
     Keywords,
     YoutubeGuard,
+    ItalianSubtitles,
     SteamGuard,
     Pause,
     Uninstall,
@@ -126,6 +128,9 @@ struct GuardGuiApp {
     // Steam Games Guard view
     steam_override_busy: bool,
     steam_override_feedback: Option<(String, Color32)>,
+
+    // Italian Learning Subtitles view
+    subtitles_state: subtitles_ui::SubtitlesPageState,
 
     // Pause view
     pause_minutes: u32,
@@ -329,6 +334,7 @@ impl GuardGuiApp {
             yt_override_feedback: None,
             steam_override_busy: false,
             steam_override_feedback: None,
+            subtitles_state: subtitles_ui::SubtitlesPageState::default(),
             pause_minutes: 15,
             pause_custom_text: "15".to_string(),
             qotd_bank: None,
@@ -367,6 +373,7 @@ impl GuardGuiApp {
         while let Some(ev) = self.worker.try_recv() {
             match ev {
                 WorkerEvent::StatusOk(st) => {
+                    self.subtitles_state.sync_from_status(&st.subtitle_status);
                     self.status = Some(st);
                     self.status_error = None;
                     self.loading_status = false;
@@ -450,6 +457,28 @@ impl GuardGuiApp {
                         ),
                         theme::STATUS_GREEN,
                     ));
+                }
+                WorkerEvent::SubtitleSettingsSaved(settings) => {
+                    self.subtitles_state.saving = false;
+                    self.subtitles_state.draft = settings;
+                    self.subtitles_state.synced_from_service = true;
+                    self.subtitles_state.feedback = Some((
+                        "Subtitle settings saved and synced to active YouTube tabs.".to_string(),
+                        theme::STATUS_GREEN,
+                    ));
+                }
+                WorkerEvent::SubtitleSettingsErr(msg) => {
+                    self.subtitles_state.saving = false;
+                    self.subtitles_state.feedback = Some((msg, theme::STATUS_RED));
+                }
+                WorkerEvent::SubtitleTestDone(res) => {
+                    self.subtitles_state.test_busy = false;
+                    self.subtitles_state.test_err = None;
+                    self.subtitles_state.test_result = Some(res);
+                }
+                WorkerEvent::SubtitleTestErr(msg) => {
+                    self.subtitles_state.test_busy = false;
+                    self.subtitles_state.test_err = Some(msg);
                 }
                 WorkerEvent::ChallengeSessionReady(session) => {
                     let return_page = match &session.action {
@@ -636,6 +665,7 @@ impl GuardGuiApp {
             (Page::UrlPaths, "URL Paths"),
             (Page::Keywords, "Keywords"),
             (Page::YoutubeGuard, "YouTube AI"),
+            (Page::ItalianSubtitles, "Italian Subtitles"),
             (Page::SteamGuard, "Steam Games"),
             (Page::Pause, "Pause"),
             (Page::Uninstall, "Uninstall"),
@@ -1085,9 +1115,11 @@ impl GuardGuiApp {
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new(
-                                "• Check status:  sc.exe query DesktopGuardianService\n• Start service: sc.exe start DesktopGuardianService\n• Or for local testing: guard-service.exe --console",
-                            )
+                            RichText::new(if shared::IS_FINAL_USER_BUILD {
+                                "• Check status:  sc.exe query DesktopGuardianService\n• Start service: sc.exe start DesktopGuardianService"
+                            } else {
+                                "• Check status:  sc.exe query DesktopGuardianService\n• Start service: sc.exe start DesktopGuardianService\n• Or for local testing: guard-service.exe --console"
+                            })
                             .color(theme::TEXT_MUTED)
                             .size(11.5)
                             .monospace(),
@@ -1883,7 +1915,11 @@ impl GuardGuiApp {
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new(
-                        "No keywords configured yet. Try adding a harmless decoy word first to test browser closing.",
+                        if shared::IS_FINAL_USER_BUILD {
+                            "No keywords configured yet. Add a word or phrase above to close matching browser searches."
+                        } else {
+                            "No keywords configured yet. Try adding a harmless decoy word first to test browser closing."
+                        },
                     )
                     .color(theme::TEXT_MUTED),
                 );
@@ -3732,7 +3768,7 @@ impl eframe::App for GuardGuiApp {
 
         if matches!(
             self.page,
-            Page::Overview | Page::YoutubeGuard | Page::SteamGuard
+            Page::Overview | Page::YoutubeGuard | Page::ItalianSubtitles | Page::SteamGuard
         ) {
             ctx.request_repaint_after(Duration::from_secs(3));
             if !self.loading_status && self.last_status_refresh.elapsed() >= Duration::from_secs(3)
@@ -3784,6 +3820,15 @@ impl eframe::App for GuardGuiApp {
                             Page::UrlPaths => self.draw_url_paths(ui),
                             Page::Keywords => self.draw_keywords(ui),
                             Page::YoutubeGuard => self.draw_youtube_guard(ui),
+                            Page::ItalianSubtitles => {
+                                let sub_st = self.status.as_ref().map(|s| &s.subtitle_status);
+                                subtitles_ui::draw_italian_subtitles_page(
+                                    ui,
+                                    &mut self.subtitles_state,
+                                    sub_st,
+                                    &self.worker,
+                                );
+                            }
                             Page::SteamGuard => self.draw_steam_guard(ui),
                             Page::Pause => self.draw_pause(ui),
                             Page::Uninstall => self.draw_uninstall(ui),

@@ -5,10 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use catguard_core::{
-    BundleLoader, CatGuardPipeline, ChannelCacheEntry, InMemoryScoreCache,
-    LanguageDetectorConfig, LinguaLanguageDetector, OpusMtTranslator, PipelineError,
-    PreprocessedImage, Reason, ScoreCache, SqliteScoreCache, TextEncoder, ThumbnailModel,
-    TokenizedText,
+    BundleLoader, CatGuardPipeline, ChannelCacheEntry, DetectedLanguage, InMemoryScoreCache,
+    LanguageDetection, LanguageDetector, LanguageDetectorConfig, LinguaLanguageDetector,
+    OpusMtTranslator, PipelineError, PreprocessedImage, Reason, ScoreCache, SqliteScoreCache,
+    TextEncoder, TextTranslator, ThumbnailModel, TokenizedText,
 };
 use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
@@ -191,6 +191,26 @@ impl TextEncoder for ServiceOrtTextEncoder {
     }
 }
 
+struct SharedLangDetector(Arc<LinguaLanguageDetector>);
+
+impl LanguageDetector for SharedLangDetector {
+    fn detect(&self, text: &str) -> LanguageDetection {
+        self.0.detect(text)
+    }
+}
+
+struct SharedTranslator(Arc<OpusMtTranslator>);
+
+impl TextTranslator for SharedTranslator {
+    fn translate_to_en(
+        &self,
+        text: &str,
+        source_lang: DetectedLanguage,
+    ) -> Result<String, catguard_core::TranslationError> {
+        self.0.translate_to_en(text, source_lang)
+    }
+}
+
 struct LivePipeline {
     _ort_env: Environment,
     pipeline: CatGuardPipeline<
@@ -199,9 +219,11 @@ struct LivePipeline {
         ServiceOrtThumbnailModel,
         ServiceOrtTextEncoder,
         PipelineCache,
-        LinguaLanguageDetector,
-        OpusMtTranslator,
+        SharedLangDetector,
+        SharedTranslator,
     >,
+    lang_detector: Arc<LinguaLanguageDetector>,
+    translator: Arc<OpusMtTranslator>,
     meta_lookup: MetaLookup,
     bundle_version: String,
     dll_path: PathBuf,
@@ -320,6 +342,7 @@ fn prob_to_bps(prob: Option<f32>) -> Option<u16> {
 pub struct YoutubeGuardEngine {
     state: RwLock<EngineInitState>,
     runtime: Mutex<YoutubeRuntimeStats>,
+    fallback_lang_detector: Arc<LinguaLanguageDetector>,
     log_fn: LogCallback,
 }
 
@@ -341,6 +364,7 @@ impl YoutubeGuardEngine {
         let engine = Arc::new(Self {
             state: RwLock::new(initial),
             runtime: Mutex::new(YoutubeRuntimeStats::default()),
+            fallback_lang_detector: Arc::new(LinguaLanguageDetector::with_defaults()),
             log_fn,
         });
 
@@ -434,9 +458,15 @@ impl YoutubeGuardEngine {
         let thumbnail_provider = YouTubeThumbnailProvider;
 
         let trans_cfg = loaded.manifest.translation.clone();
-        let lang_detector = LinguaLanguageDetector::new(LanguageDetectorConfig::from(&trans_cfg));
+        let lang_detector = Arc::new(LinguaLanguageDetector::new(LanguageDetectorConfig::from(
+            &trans_cfg,
+        )));
         let models_root = bundle_dir.join(&trans_cfg.models_dir);
-        let translator = OpusMtTranslator::new(ort_env.clone(), models_root, trans_cfg);
+        let translator = Arc::new(OpusMtTranslator::new(
+            ort_env.clone(),
+            models_root,
+            trans_cfg,
+        ));
 
         let pipeline = CatGuardPipeline::from_bundle(
             loaded,
@@ -446,11 +476,16 @@ impl YoutubeGuardEngine {
             text_encoder,
             cache,
         )
-        .with_translation(lang_detector, translator);
+        .with_translation(
+            SharedLangDetector(Arc::clone(&lang_detector)),
+            SharedTranslator(Arc::clone(&translator)),
+        );
 
         Ok(LivePipeline {
             _ort_env: ort_env,
             pipeline,
+            lang_detector,
+            translator,
             meta_lookup,
             bundle_version,
             dll_path,
@@ -464,6 +499,7 @@ impl YoutubeGuardEngine {
                 video_id: video_id.to_string(),
                 block: false,
                 reason: "invalid_video_id".to_string(),
+                detected_language: None,
                 final_prob_bps: None,
                 title: None,
                 channel_name: None,
@@ -504,6 +540,7 @@ impl YoutubeGuardEngine {
                     video_id: video_id.to_string(),
                     block: false,
                     reason: "engine_not_ready".to_string(),
+                    detected_language: None,
                     final_prob_bps: None,
                     title: None,
                     channel_name: None,
@@ -529,6 +566,7 @@ impl YoutubeGuardEngine {
                     video_id: video_id.to_string(),
                     block: outcome.block,
                     reason: format_reason(&outcome.reason),
+                    detected_language: outcome.details.detected_language.clone(),
                     final_prob_bps: prob_to_bps(outcome.final_prob),
                     title,
                     channel_name,
@@ -570,6 +608,7 @@ impl YoutubeGuardEngine {
                     video_id: video_id.to_string(),
                     block: false,
                     reason: "error_fail_safe_allow".to_string(),
+                    detected_language: None,
                     final_prob_bps: None,
                     title: None,
                     channel_name: None,
@@ -613,6 +652,49 @@ impl YoutubeGuardEngine {
         }
 
         record
+    }
+
+    pub fn detect_language_text(&self, text: &str) -> LanguageDetection {
+        if let Ok(guard) = self.state.read() {
+            if let EngineInitState::Ready(live) = &*guard {
+                return live.lang_detector.detect(text);
+            }
+        }
+        self.fallback_lang_detector.detect(text)
+    }
+
+    pub fn is_opus_mt_available(&self) -> bool {
+        if let Ok(guard) = self.state.read() {
+            if let EngineInitState::Ready(live) = &*guard {
+                return live.translator.models_root().join("it_en").join("opus_config.json").is_file();
+            }
+        }
+        false
+    }
+
+    /// Lazily translates an Italian sentence to English using the already-bundled
+    /// `Opus-MT` `it_en` model inside `guard-service.exe` (zero model duplication).
+    pub fn translate_it_to_en(&self, text: &str) -> Result<String, String> {
+        let translator = match self.state.read() {
+            Ok(guard) => match &*guard {
+                EngineInitState::Ready(live) => Arc::clone(&live.translator),
+                _ => return Err("Opus-MT engine not ready".to_string()),
+            },
+            Err(_) => return Err("engine state lock poisoned".to_string()),
+        };
+        translator
+            .translate_to_en(text, DetectedLanguage::Italian)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cached_eval(&self, video_id: &str) -> Option<YoutubeEvalRecord> {
+        let rt = self.runtime.lock().ok()?;
+        let (rec, cached_at, ttl) = rt.verdict_cache.get(video_id)?;
+        (cached_at.elapsed() < *ttl).then(|| {
+            let mut hit = rec.clone();
+            hit.cached = true;
+            hit
+        })
     }
 
     pub fn snapshot(&self, config_enabled: bool) -> YoutubeGuardSnapshot {

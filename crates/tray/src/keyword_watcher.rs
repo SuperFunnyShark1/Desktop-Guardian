@@ -547,11 +547,27 @@ pub fn is_search_page_title(title: &str) -> bool {
         || lower.contains(" - brave search")
 }
 
+/// Returns `true` for internal browser / extension schemes that must never
+/// trigger keyword-watcher window closure.
+pub fn is_browser_internal_or_extension_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("chrome-extension://")
+        || lower.starts_with("moz-extension://")
+        || lower.starts_with("vivaldi-extension://")
+        || lower.starts_with("edge-extension://")
+        || lower.starts_with("extension://")
+        || lower.starts_with("chrome://")
+        || lower.starts_with("vivaldi://")
+        || lower.starts_with("edge://")
+        || lower.starts_with("brave://")
+        || lower.starts_with("about:")
+}
+
 /// Decides whether the foreground browser window should be closed.
 ///
 /// - If the address bar URL is readable:
-///   - Allowlisted domains (e.g., `gemini.google.com`, `github.com`) immediately
-///     return `None`.
+///   - Browser extension / internal pages (`chrome-extension://`, `moz-extension://`, etc.)
+///     and allowlisted domains immediately return `None`.
 ///   - Otherwise ONLY the URL text is checked; tab titles are NEVER checked so
 ///     chat boxes and non-search UI titles cannot cause false positives.
 /// - If the address bar URL is unreadable (`None`):
@@ -569,7 +585,9 @@ pub fn evaluate_browser_check(
     if let Some(url) = url_text {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
-            if is_allowlisted_url(trimmed, allowlist) {
+            if is_browser_internal_or_extension_url(trimmed)
+                || is_allowlisted_url(trimmed, allowlist)
+            {
                 return None;
             }
             return match_keyword(trimmed, keywords).map(ToOwned::to_owned);
@@ -2862,6 +2880,47 @@ mod tests {
         assert!(!budget.is_video_overridden_at("dQw4w9WgXcQ", t0));
         // After 6h window expires, exemption clears too
         assert!(!budget.is_video_overridden_at("UO4X2oKmi68", t0 + 21_600));
+    }
+
+    #[test]
+    fn extension_and_browser_internal_urls_never_trigger_keyword_close() {
+        let kw = vec!["popup".to_string(), "extensions".to_string(), "subtitles".to_string()];
+        assert_eq!(
+            evaluate_browser_check(
+                Some("chrome-extension://fcbpmnpdhcfphpnmhimeflbccoagfhjj/popup.html"),
+                "Desktop Guardian Subtitles",
+                &kw,
+                DEFAULT_ALLOWLISTED_DOMAINS,
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_browser_check(
+                Some("moz-extension://1234-5678/popup.html"),
+                "Subtitles",
+                &kw,
+                DEFAULT_ALLOWLISTED_DOMAINS,
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_browser_check(
+                Some("vivaldi://extensions"),
+                "Extensions",
+                &kw,
+                DEFAULT_ALLOWLISTED_DOMAINS,
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_browser_check(
+                Some("about:debugging#/runtime/this-firefox"),
+                "Debugging",
+                &kw,
+                DEFAULT_ALLOWLISTED_DOMAINS,
+            ),
+            None
+        );
     }
 
     #[cfg(windows)]
