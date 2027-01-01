@@ -175,3 +175,5 @@ document.getElementById("btn-reshuffle").addEventListener("click", () => {
 });
 
 loadState();
+document.getElementById("conn-badge").title = `Extension v${api.runtime.getManifest().version}`;
+document.getElementById("footer-ver").textContent = `Extension v${api.runtime.getManifest().version}`;

@@ -533,6 +533,8 @@ pub struct SubtitleRuntimeStatus {
     #[serde(default)]
     pub last_extension_browser: Option<String>,
     #[serde(default)]
+    pub last_extension_version: Option<String>,
+    #[serde(default)]
     pub last_video_id: Option<String>,
     #[serde(default)]
     pub last_video_status: Option<String>,

@@ -134,6 +134,8 @@ pub enum Request {
         browser: Option<String>,
         #[serde(default)]
         video_id: Option<String>,
+        #[serde(default)]
+        extension_version: Option<String>,
     },
 }
 

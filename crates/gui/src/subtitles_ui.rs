@@ -785,6 +785,21 @@ pub fn draw_italian_subtitles_page(
         );
 
         if let Some(st) = sub_status {
+            if let Some(ver) = &st.last_extension_version {
+                let outdated = ver != shared::ext_install::EXPECTED_EXTENSION_VERSION;
+                ui.label(
+                    RichText::new(if outdated {
+                        format!(
+                            "Browser extension v{ver} is OUTDATED (latest v{}). Open your browser's Extensions page, click Reload on 'Desktop Guardian \u{2014} Italian Learning Subtitles', then refresh the YouTube tab.",
+                            shared::ext_install::EXPECTED_EXTENSION_VERSION
+                        )
+                    } else {
+                        format!("Browser extension v{ver} is up to date.")
+                    })
+                    .color(if outdated { theme::STATUS_AMBER } else { theme::STATUS_GREEN })
+                    .size(12.0),
+                );
+            }
             if let Some(vid) = &st.last_video_id {
                 ui.label(
                     RichText::new(format!(

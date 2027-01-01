@@ -1139,6 +1139,16 @@ fn main() {
                         "  Gloss cache:       entries={}, hits={}, misses={}",
                         st.cache_entries, st.cache_hits, st.cache_misses
                     );
+                    if let Some(ver) = &st.last_extension_version {
+                        if ver == shared::ext_install::EXPECTED_EXTENSION_VERSION {
+                            println!("  Extension:         v{ver} (up to date)");
+                        } else {
+                            println!(
+                                "  Extension:         v{ver} OUTDATED (latest v{}) - click Reload on the extension in your browser's Extensions page, then refresh the YouTube tab",
+                                shared::ext_install::EXPECTED_EXTENSION_VERSION
+                            );
+                        }
+                    }
                     if let Some(vid) = &st.last_video_id {
                         println!(
                             "  Last video:        {} ({})",

@@ -2240,7 +2240,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     let pipe_yt = Arc::clone(&youtube_engine);
     let pipe_sub = Arc::clone(&subtitle_engine);
     let pipe_result = run_pipe_server(&cfg.pipe_name, &STOP_FLAG, move |req| {
-        if let Request::ExtensionHeartbeat { browser, video_id } = &req.request {
+        if let Request::ExtensionHeartbeat { browser, video_id, extension_version } = &req.request {
             if req.version != IPC_PROTOCOL_VERSION {
                 return ResponseEnvelope::new(Response::Error {
                     code: "version_mismatch".to_string(),
@@ -2250,7 +2250,11 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
                     ),
                 });
             }
-            pipe_sub.record_heartbeat(browser.as_deref(), video_id.as_deref());
+            pipe_sub.record_heartbeat(
+                browser.as_deref(),
+                video_id.as_deref(),
+                extension_version.as_deref(),
+            );
             let settings = match pipe_state.lock() {
                 Ok(g) => g.subtitle_settings.clone(),
                 Err(_) => SubtitleSettings::default(),

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Desktop Guardian — Italian Learning Subtitles",
   "short_name": "DG Italian Subs",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Live Italian YouTube subtitles with 1 random English-glossed word per sentence, powered locally by Desktop Guardian.",
   "browser_specific_settings": {
     "gecko": {

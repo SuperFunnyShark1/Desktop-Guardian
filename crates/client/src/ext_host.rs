@@ -28,6 +28,8 @@ pub enum HostRequest {
         browser: Option<String>,
         #[serde(default)]
         video_id: Option<String>,
+        #[serde(default)]
+        extension_version: Option<String>,
     },
     GetStatus,
     UpdateSettings {
@@ -159,11 +161,12 @@ pub fn write_native_message<W: Write>(writer: &mut W, payload: &[u8]) -> io::Res
 
 fn validate_and_translate_request(req: HostRequest) -> Result<Request, (String, String)> {
     match req {
-        HostRequest::Ping { browser, video_id } => {
+        HostRequest::Ping { browser, video_id, extension_version } => {
             let valid_vid = video_id.filter(|v| is_valid_youtube_video_id(v));
             Ok(Request::ExtensionHeartbeat {
                 browser: browser.map(|b| b.chars().take(64).collect()),
                 video_id: valid_vid,
+                extension_version: extension_version.map(|v| v.chars().take(24).collect()),
             })
         }
         HostRequest::GetStatus => Ok(Request::GetSubtitleStatus),

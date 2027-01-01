@@ -121,7 +121,14 @@ function broadcastSettingsIfChanged(settings) {
 }
 
 async function pollSettingsHeartbeat() {
-  const res = await sendNative({ type: "ping", browser: detectBrowserName() }, 5000);
+  const res = await sendNative(
+    {
+      type: "ping",
+      browser: detectBrowserName(),
+      extension_version: api.runtime.getManifest().version,
+    },
+    5000
+  );
   if (res && res.ok && res.data && res.data.settings) {
     broadcastSettingsIfChanged(res.data.settings);
   }

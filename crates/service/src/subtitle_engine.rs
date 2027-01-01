@@ -848,6 +848,7 @@ impl MemoryCache {
 }
 
 struct RuntimeTelemetry {
+    last_extension_version: Option<String>,
     last_heartbeat_at: Option<u64>,
     last_heartbeat_browser: Option<String>,
     last_video_id: Option<String>,
@@ -857,6 +858,7 @@ struct RuntimeTelemetry {
 impl Default for RuntimeTelemetry {
     fn default() -> Self {
         Self {
+            last_extension_version: None,
             last_heartbeat_at: None,
             last_heartbeat_browser: None,
             last_video_id: None,
@@ -951,9 +953,17 @@ impl SubtitleEngine {
         }
     }
 
-    pub fn record_heartbeat(&self, browser: Option<&str>, video_id: Option<&str>) {
+    pub fn record_heartbeat(
+        &self,
+        browser: Option<&str>,
+        video_id: Option<&str>,
+        extension_version: Option<&str>,
+    ) {
         if let Ok(mut t) = self.telemetry.lock() {
             t.last_heartbeat_at = Some(unix_now_secs());
+            if let Some(ver) = extension_version.map(str::trim).filter(|s| !s.is_empty()) {
+                t.last_extension_version = Some(ver.chars().take(24).collect());
+            }
             if let Some(b) = browser.map(str::trim).filter(|s| !s.is_empty()) {
                 t.last_heartbeat_browser = Some(b.chars().take(64).collect());
             }
@@ -979,14 +989,15 @@ impl SubtitleEngine {
             Ok(c) => (c.map.len(), c.hits, c.misses),
             Err(_) => (0, 0, 0),
         };
-        let (hb_at, hb_browser, last_vid, last_st) = match self.telemetry.lock() {
+        let (hb_at, hb_browser, last_vid, last_st, ext_ver) = match self.telemetry.lock() {
             Ok(t) => (
                 t.last_heartbeat_at,
                 t.last_heartbeat_browser.clone(),
                 t.last_video_id.clone(),
                 t.last_video_status.clone(),
+                t.last_extension_version.clone(),
             ),
-            Err(_) => (None, None, None, None),
+            Err(_) => (None, None, None, None, None),
         };
         SubtitleRuntimeStatus {
             settings,
@@ -1000,6 +1011,7 @@ impl SubtitleEngine {
             cache_misses,
             last_extension_heartbeat_at: hb_at,
             last_extension_browser: hb_browser,
+            last_extension_version: ext_ver,
             last_video_id: last_vid,
             last_video_status: last_st,
         }
@@ -1018,7 +1030,7 @@ impl SubtitleEngine {
         service_paused: bool,
         yt_engine: &YoutubeGuardEngine,
     ) -> CheckItalianVideoResult {
-        self.record_heartbeat(browser, Some(video_id));
+        self.record_heartbeat(browser, Some(video_id), None);
 
         if !settings.enabled {
             let status = ItalianVideoStatus::Disabled;
