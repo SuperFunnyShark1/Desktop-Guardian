@@ -20,6 +20,12 @@ pub struct SubtitlesPageState {
     pub draft: SubtitleSettings,
     pub synced_from_service: bool,
     pub saving: bool,
+    /// Settings as last reported by the service; `draft` differs while edits are unsaved.
+    last_synced: SubtitleSettings,
+    /// Draft carried by the save in progress.
+    sent: Option<SubtitleSettings>,
+    /// The draft changed again while a save was in progress.
+    save_again: bool,
     pub feedback: Option<(String, Color32)>,
     pub test_input: String,
     pub test_busy: bool,
@@ -35,6 +41,9 @@ impl Default for SubtitlesPageState {
             draft: SubtitleSettings::default(),
             synced_from_service: false,
             saving: false,
+            last_synced: SubtitleSettings::default(),
+            sent: None,
+            save_again: false,
             feedback: None,
             test_input: "Ho dimenticato le chiavi sul tavolo.".to_string(),
             test_busy: false,
@@ -48,11 +57,49 @@ impl Default for SubtitlesPageState {
 
 impl SubtitlesPageState {
     pub fn sync_from_status(&mut self, sub_status: &SubtitleRuntimeStatus) {
-        if !self.synced_from_service {
-            self.draft = sub_status.settings.clone();
+        self.sync_draft(&sub_status.settings);
+        self.refresh_browser_statuses(sub_status);
+    }
+
+    /// Follows changes made elsewhere (browser popup, CLI) unless there are unsaved edits.
+    fn sync_draft(&mut self, settings: &SubtitleSettings) {
+        if !self.synced_from_service || (!self.saving && self.draft == self.last_synced) {
+            self.draft = settings.clone();
+            self.last_synced = settings.clone();
             self.synced_from_service = true;
         }
-        self.refresh_browser_statuses(sub_status);
+    }
+
+    fn begin_save(&mut self) -> SubtitleSettings {
+        self.draft.normalize();
+        self.saving = true;
+        self.save_again = false;
+        self.sent = Some(self.draft.clone());
+        self.draft.clone()
+    }
+
+    /// Handles a save/reshuffle reply. Returns the draft when it was edited while the
+    /// save was running and still has to be sent.
+    pub fn finish_save(&mut self, saved: SubtitleSettings) -> Option<SubtitleSettings> {
+        self.saving = false;
+        self.synced_from_service = true;
+        let untouched = self.draft == *self.sent.as_ref().unwrap_or(&self.last_synced);
+        self.sent = None;
+        self.last_synced = saved.clone();
+        if untouched {
+            self.draft = saved;
+            self.save_again = false;
+            return None;
+        }
+        // Keep newer edits, but not an outdated word-picking seed.
+        self.draft.session_seed = saved.session_seed;
+        self.save_again.then(|| self.begin_save())
+    }
+
+    pub fn fail_save(&mut self) {
+        self.saving = false;
+        self.save_again = false;
+        self.sent = None;
     }
 
     pub fn refresh_browser_statuses(&mut self, sub_status: &SubtitleRuntimeStatus) {
@@ -197,6 +244,7 @@ pub fn draw_italian_subtitles_page(
     ui.add_space(10.0);
 
     let mut dirty = false;
+    let gloss_options_before = state.draft.options_fingerprint();
 
     // -------------------------------------------------------------------------
     // 1. Live Preview + Master Toggle & Presets
@@ -225,7 +273,10 @@ pub fn draw_italian_subtitles_page(
                 {
                     dirty = true;
                 }
-                if ui.button("Reshuffle Words").clicked() {
+                if ui
+                    .add_enabled(!state.saving, egui::Button::new("Reshuffle Words"))
+                    .clicked()
+                {
                     state.saving = true;
                     worker.send(WorkerCmd::ReshuffleSubtitleSeed);
                 }
@@ -920,11 +971,58 @@ pub fn draw_italian_subtitles_page(
         let _ = BrowserKind::ALL;
     });
 
-    if dirty && !state.saving {
-        state.draft.normalize();
-        state.saving = true;
-        worker.send(WorkerCmd::UpdateSubtitleSettings {
-            settings: state.draft.clone(),
-        });
+    if state.draft.options_fingerprint() != gloss_options_before {
+        // The tested sentence was glossed with the old options; go back to the sample preview.
+        state.test_result = None;
+    }
+    if dirty {
+        if state.saving {
+            state.save_again = true;
+        } else {
+            let settings = state.begin_save();
+            worker.send(WorkerCmd::UpdateSubtitleSettings { settings });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_words(n: u32) -> SubtitleSettings {
+        let mut s = SubtitleSettings::default();
+        s.gloss_words_per_sentence = n as _;
+        s
+    }
+
+    #[test]
+    fn edits_made_while_saving_are_kept_and_sent_afterwards() {
+        let mut st = SubtitlesPageState::default();
+        st.sync_draft(&with_words(1));
+
+        // Dragging the slider 1 -> 2 -> 5: the first step is being saved meanwhile.
+        st.draft.gloss_words_per_sentence = 2;
+        let first = st.begin_save();
+        st.draft.gloss_words_per_sentence = 5;
+        st.save_again = true;
+
+        let next = st.finish_save(first).expect("newer edit must be sent");
+        assert_eq!(next.gloss_words_per_sentence, 5);
+        assert!(st.saving);
+        assert!(st.finish_save(next).is_none());
+        assert!(!st.saving);
+        assert_eq!(st.draft.gloss_words_per_sentence, 5);
+    }
+
+    #[test]
+    fn follows_external_changes_but_never_drops_unsaved_edits() {
+        let mut st = SubtitlesPageState::default();
+        st.sync_draft(&with_words(1));
+        st.sync_draft(&with_words(4)); // e.g. changed in the browser popup
+        assert_eq!(st.draft.gloss_words_per_sentence, 4);
+
+        st.draft.text_color = "#12".to_string(); // hex field is still being typed
+        st.sync_draft(&with_words(6));
+        assert_eq!(st.draft.text_color, "#12");
     }
 }

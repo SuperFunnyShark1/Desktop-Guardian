@@ -6,13 +6,19 @@
   if (window.__DG_IT_SUB_CONTENT__) return;
   window.__DG_IT_SUB_CONTENT__ = true;
 
-  const api = typeof browser !== "undefined" ? browser : chrome;
+  // `chrome.*` supports callbacks + lastError in every target browser (Firefox included).
+  const api = typeof chrome !== "undefined" ? chrome : browser;
   const PAGE_SRC = "dg-it-sub-page";
   const CONTENT_SRC = "dg-it-sub-content";
-  const BATCH_SIZE = 15;
+  // Small batches so the first translated lines show up quickly and replies stay far
+  // below the 64 KB IPC cap even with many words per sentence.
+  const BATCH_SIZE = 3;
+  const PREFETCH_BATCHES = 10;
+  const MAX_IN_FLIGHT_BATCHES = 3;
+  const GLOSS_RETRY_MS = 2000;
 
   // In Firefox (where MV3 world:MAIN isn't declared in manifest), inject page_hook.js cleanly
-  if (typeof browser !== "undefined" && api.runtime && api.runtime.getURL) {
+  if (api.runtime && api.runtime.getURL && api.runtime.getURL("").startsWith("moz-extension:")) {
     try {
       const s = document.createElement("script");
       s.src = api.runtime.getURL("page_hook.js");
@@ -66,6 +72,11 @@
   // User-clicked word translations keyed by `${sentenceIndex}:${charStart}:${charEnd}`
   let clickedWordGlosses = new Map();
   let inFlightBatches = new Set();
+  // Bumped whenever cached glosses become invalid, so late replies computed with
+  // previous settings (or for a previous sentence split) are discarded.
+  let glossEpoch = 0;
+  let glossRetryAt = 0;
+  let lastPrefetchIndex = -1;
   let perVideoOffsetMs = 0;
 
   let overlayLayer = null;
@@ -116,10 +127,8 @@
   function ensureOverlayMounted() {
     const player = getPlayerContainer();
     if (!player) return false;
-    if (overlayLayer && overlayLayer.parentElement === player) {
-      applyStylesToOverlay();
-      return true;
-    }
+    // Styles are re-applied by applySettings() only when settings actually change.
+    if (overlayLayer && overlayLayer.parentElement === player) return true;
     if (overlayLayer) {
       overlayLayer.remove();
     }
@@ -153,11 +162,9 @@
   function setNativeCaptionHidden(hide) {
     const player = getPlayerContainer();
     if (!player) return;
-    if (hide) {
-      player.classList.add("dg-it-sub-active");
-    } else {
-      player.classList.remove("dg-it-sub-active");
-    }
+    // Runs every frame: only touch the DOM on an actual change.
+    if (player.classList.contains("dg-it-sub-active") === hide) return;
+    player.classList.toggle("dg-it-sub-active", hide);
   }
 
   function applyStylesToOverlay() {
@@ -189,14 +196,14 @@
     );
   }
 
-  function showToast(msg) {
+  function showToast(msg, durationMs = 1500) {
     if (!toastEl) return;
     toastEl.textContent = msg;
     toastEl.classList.add("dg-it-toast-show");
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (toastEl) toastEl.classList.remove("dg-it-toast-show");
-    }, 1500);
+    }, durationMs);
   }
 
   function reportStatusToBackground() {
@@ -389,55 +396,90 @@
   // Gloss Batching & Safe DOM Rendering
   // =========================================================================
 
-  async function requestGlossWindow(centerIndex) {
+  function invalidateGlosses() {
+    glossEpoch += 1;
+    glossByIndex.clear();
+    inFlightBatches.clear();
+    glossRetryAt = 0;
+    lastPrefetchIndex = -1;
+    lastRenderedKey = "";
+  }
+
+  // Requests the first batch that is still missing at or after `centerIndex`.
+  // Batches are requested one after another (each reply triggers the next), so the
+  // line on screen is always translated before the prefetched ones.
+  function requestGlossWindow(centerIndex) {
     if (!currentVideoId || !isItalianConfirmed || !settings.enabled) return;
     if (sentences.length === 0) return;
+    if (inFlightBatches.size >= MAX_IN_FLIGHT_BATCHES || Date.now() < glossRetryAt) return;
 
-    const batchStart = Math.floor(Math.max(0, centerIndex) / BATCH_SIZE) * BATCH_SIZE;
-    for (const start of [batchStart, batchStart + BATCH_SIZE]) {
-      if (start >= sentences.length) continue;
-      if (inFlightBatches.has(start)) continue;
-
-      const slice = sentences
-        .slice(start, start + BATCH_SIZE)
-        .filter((s) => !glossByIndex.has(s.sentence_index));
-      if (slice.length === 0) continue;
-
-      inFlightBatches.add(start);
-      const vidAtCall = currentVideoId;
-      const seedAtCall = settings.session_seed;
-      const prefixSlice = sentences
-        .slice(Math.max(0, start - 2), start)
-        .map((s) => s.text);
-      const batchEnd = Math.min(sentences.length, start + BATCH_SIZE);
-      const suffixSlice = sentences
-        .slice(batchEnd, Math.min(sentences.length, batchEnd + 2))
-        .map((s) => s.text);
-
-      api.runtime.sendMessage(
-        {
-          type: "DG_GLOSS_BATCH",
-          videoId: vidAtCall,
-          sentences: slice.map((s) => ({ sentence_index: s.sentence_index, text: s.text })),
-          contextPrefix: prefixSlice,
-          contextSuffix: suffixSlice,
-          sessionSeed: seedAtCall,
-          preferContentWords: settings.prefer_content_words,
-          includeFullEnglish: settings.show_full_sentence_on_hover,
-        },
-        (resp) => {
-          inFlightBatches.delete(start);
-          if (api.runtime.lastError || !resp || !resp.ok || !resp.data) return;
-          if (vidAtCall !== currentVideoId || seedAtCall !== settings.session_seed) return;
-          const items = resp.data.sentences || [];
-          for (const g of items) {
-            glossByIndex.set(g.sentence_index, g);
-          }
-          lastRenderedKey = "";
-          renderCurrentCue();
-        }
-      );
+    const firstStart = Math.floor(Math.max(0, centerIndex) / BATCH_SIZE) * BATCH_SIZE;
+    for (let n = 0; n < PREFETCH_BATCHES; n++) {
+      const start = firstStart + n * BATCH_SIZE;
+      if (start >= sentences.length || inFlightBatches.has(start)) return;
+      const batch = sentences.slice(start, start + BATCH_SIZE);
+      if (batch.every((s) => glossByIndex.has(s.sentence_index))) continue;
+      sendGlossBatch(start, batch, centerIndex);
+      return;
     }
+  }
+
+  function sendGlossBatch(start, batch, centerIndex) {
+    inFlightBatches.add(start);
+    const epochAtCall = glossEpoch;
+    const batchEnd = start + batch.length;
+    api.runtime.sendMessage(
+      {
+        type: "DG_GLOSS_BATCH",
+        videoId: currentVideoId,
+        sentences: batch.map((s) => ({ sentence_index: s.sentence_index, text: s.text })),
+        contextPrefix: sentences.slice(Math.max(0, start - 2), start).map((s) => s.text),
+        contextSuffix: sentences.slice(batchEnd, batchEnd + 2).map((s) => s.text),
+        sessionSeed: settings.session_seed,
+        preferContentWords: settings.prefer_content_words,
+        includeFullEnglish: settings.show_full_sentence_on_hover,
+      },
+      (resp) => {
+        const failed = api.runtime.lastError || !resp || !resp.ok || !resp.data;
+        // A newer generation owns both maps now: never touch them from a stale reply.
+        if (epochAtCall !== glossEpoch) return;
+        inFlightBatches.delete(start);
+        if (failed) {
+          glossRetryAt = Date.now() + GLOSS_RETRY_MS;
+          return;
+        }
+        for (const g of resp.data.sentences || []) {
+          glossByIndex.set(g.sentence_index, g);
+        }
+        for (const s of batch) {
+          if (!glossByIndex.has(s.sentence_index)) {
+            glossByIndex.set(s.sentence_index, { sentence_index: s.sentence_index, glossed_words: [] });
+          }
+        }
+        lastRenderedKey = "";
+        renderCurrentCue();
+        requestGlossWindow(Math.max(centerIndex, lastPrefetchIndex));
+      }
+    );
+  }
+
+  function firstSentenceIndexFrom(adjustedMs) {
+    // Binary search for the first sentence starting at or after adjustedMs
+    let lo = 0;
+    let hi = sentences.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sentences[mid].startMs >= adjustedMs) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo < sentences.length ? lo : -1;
+  }
+
+  function currentSentenceIndex() {
+    const video = getVideoElement();
+    if (!video) return -1;
+    const totalOffsetMs = (settings.timing_offset_ms || 0) + perVideoOffsetMs;
+    return findActiveSentenceIndex(video.currentTime * 1000 - totalOffsetMs);
   }
 
   function findActiveSentenceIndex(adjustedMs) {
@@ -521,6 +563,7 @@
     }
 
     const vidAtCall = currentVideoId;
+    const sentencesAtCall = sentences;
     api.runtime.sendMessage(
       {
         type: "DG_GLOSS_WORD",
@@ -533,11 +576,24 @@
         contextAfter,
       },
       (resp) => {
-        if (vidAtCall !== currentVideoId) return;
-        if (api.runtime.lastError || !resp || !resp.ok || !resp.data || !resp.data.gloss) {
+        const transportErr = api.runtime.lastError;
+        if (vidAtCall !== currentVideoId || sentencesAtCall !== sentences) return;
+        if (transportErr || !resp || !resp.ok || !resp.data || !resp.data.gloss) {
           clickedWordGlosses.delete(key);
-          showToast("No translation available for that word");
+          const noMatch = !transportErr && resp && (resp.ok || resp.error_code === "gloss_failed");
+          showToast(
+            noMatch
+              ? "No translation available for that word"
+              : "Desktop Guardian did not answer \u2014 click the word again",
+            2500
+          );
         } else {
+          const cur = currentSentenceIndex();
+          if (cur < 0 || sentences[cur].sentence_index !== sentenceIdx) {
+            // The line already left the screen: still show the requested translation.
+            const word = Array.from(sentenceText).slice(charStart, charEnd).join("");
+            showToast(`${word} = ${resp.data.gloss}`, 3500);
+          }
           clickedWordGlosses.set(key, {
             status: "ready",
             gloss: resp.data.gloss,
@@ -662,25 +718,24 @@
         subtitleBox.classList.remove("dg-it-clicked");
       }
       // Prefetch upcoming batch even during brief silence gaps
-      const upcoming = sentences.findIndex((s) => s.startMs >= adjustedMs);
-      if (upcoming >= 0) void requestGlossWindow(upcoming);
+      const upcoming = firstSentenceIndexFrom(adjustedMs);
+      if (upcoming >= 0 && (upcoming !== lastPrefetchIndex || !glossByIndex.has(upcoming))) {
+        lastPrefetchIndex = upcoming;
+        requestGlossWindow(upcoming);
+      }
       return;
     }
 
     const sentence = sentences[idx];
     const glossed = glossByIndex.get(sentence.sentence_index) || null;
-    if (!glossed) {
-      void requestGlossWindow(idx);
-    } else if ((idx + 1) % BATCH_SIZE >= BATCH_SIZE - 4) {
-      void requestGlossWindow(idx + BATCH_SIZE);
+    if (!glossed || idx !== lastPrefetchIndex) {
+      lastPrefetchIndex = idx;
+      requestGlossWindow(idx);
     }
 
-    const clickSig = Array.from(clickedWordGlosses.entries())
-      .filter(([k]) => k.startsWith(`${sentence.sentence_index}:`))
-      .map(([k, v]) => `${k}=${v.gloss}`)
-      .join(",");
+    // Word clicks reset lastRenderedKey themselves, so they don't need to be in the key.
     const autoCount = glossed && Array.isArray(glossed.glossed_words) ? glossed.glossed_words.length : 0;
-    const key = `${sentence.sentence_index}:${autoCount}:${glossed ? glossed.gloss || "raw" : "pending"}:${clickSig}:${settings.session_seed}:${settings.highlight_glossed_word}:${settings.show_full_sentence_on_hover}`;
+    const key = `${sentence.sentence_index}:${autoCount}:${glossed ? glossed.gloss || "raw" : "pending"}:${settings.session_seed}:${settings.highlight_glossed_word}:${settings.show_full_sentence_on_hover}`;
     if (key === lastRenderedKey) return;
     lastRenderedKey = key;
     subtitleBox.classList.remove("dg-it-clicked");
@@ -707,19 +762,46 @@
   // Video Lifecycle & Italian Detection Flow
   // =========================================================================
 
+  // Merges settings from the service and drops everything computed with the old ones.
+  function applySettings(next) {
+    const prev = settings;
+    settings = { ...settings, ...next };
+    applyStylesToOverlay();
+    const changed = (...keys) => keys.some((k) => prev[k] !== settings[k]);
+    const segChanged = changed("min_cue_duration_ms", "max_cue_duration_ms", "max_chars_per_line");
+    const glossChanged = changed(
+      "session_seed",
+      "prefer_content_words",
+      "show_full_sentence_on_hover",
+      "contextual_ai_translation",
+      "gloss_count_mode",
+      "gloss_words_per_sentence",
+      "gloss_percentage"
+    );
+    if (segChanged && rawEvents.length > 0) {
+      sentences = buildSentences(rawEvents);
+      clickedWordGlosses.clear();
+    }
+    if (segChanged || glossChanged) invalidateGlosses();
+    lastRenderedKey = "";
+    return {
+      enabledChanged: changed("enabled"),
+      trackPrefChanged: changed("prefer_manual_it_track"),
+    };
+  }
+
   function resetVideoState(newVideoId) {
+    stopSyncLoop();
     currentVideoId = newVideoId;
     discoveredTracks = [];
     isItalianConfirmed = false;
     fallbackCheckedWithSample = false;
     rawEvents = [];
     sentences = [];
-    glossByIndex.clear();
+    invalidateGlosses();
     clickedWordGlosses.clear();
-    inFlightBatches.clear();
     perVideoOffsetMs = 0;
     activeTrackLabel = "";
-    lastRenderedKey = "";
     statusLabel = newVideoId ? "Checking language..." : "Not on video page";
     setNativeCaptionHidden(false);
     if (subtitleBox) subtitleBox.classList.add("dg-it-hidden");
@@ -752,8 +834,7 @@
         if (vid !== currentVideoId) return;
 
         if (resp.data.settings) {
-          settings = { ...settings, ...resp.data.settings };
-          applyStylesToOverlay();
+          applySettings(resp.data.settings);
         }
 
         const st = resp.data.video_status || {};
@@ -766,7 +847,7 @@
             if (sentences.length === 0) {
               postToPage("LOAD_TRACK", { videoId: vid, track: chosenTrack });
             } else {
-              void requestGlossWindow(0);
+              requestGlossWindow(Math.max(0, currentSentenceIndex()));
               startSyncLoop();
             }
           } else {
@@ -856,8 +937,8 @@
 
       rawEvents = parsed;
       sentences = buildSentences(rawEvents);
-      glossByIndex.clear();
-      inFlightBatches.clear();
+      invalidateGlosses();
+      clickedWordGlosses.clear();
       activeTrackLabel = `${msg.lang} (${msg.isAsr ? "auto" : "manual"})`;
 
       if (!isItalianConfirmed) {
@@ -876,10 +957,7 @@
       statusLabel = "Italian detected — subtitles active";
       reportStatusToBackground();
       startSyncLoop();
-      const video = getVideoElement();
-      const curMs = video ? video.currentTime * 1000 : 0;
-      const curIdx = Math.max(0, findActiveSentenceIndex(curMs));
-      void requestGlossWindow(curIdx);
+      requestGlossWindow(Math.max(0, currentSentenceIndex()));
     }
   });
 
@@ -887,54 +965,26 @@
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return false;
     if (msg.type === "DG_SETTINGS_UPDATED" && msg.settings) {
-      const prev = settings;
-      settings = { ...settings, ...msg.settings };
-      applyStylesToOverlay();
-
-      const trackPrefChanged = prev.prefer_manual_it_track !== settings.prefer_manual_it_track;
-      const glossChanged =
-        prev.session_seed !== settings.session_seed ||
-        prev.prefer_content_words !== settings.prefer_content_words ||
-        prev.show_full_sentence_on_hover !== settings.show_full_sentence_on_hover ||
-        prev.contextual_ai_translation !== settings.contextual_ai_translation ||
-        prev.gloss_count_mode !== settings.gloss_count_mode ||
-        prev.gloss_words_per_sentence !== settings.gloss_words_per_sentence ||
-        prev.gloss_percentage !== settings.gloss_percentage;
-      const segChanged =
-        prev.min_cue_duration_ms !== settings.min_cue_duration_ms ||
-        prev.max_cue_duration_ms !== settings.max_cue_duration_ms ||
-        prev.max_chars_per_line !== settings.max_chars_per_line;
+      const { enabledChanged, trackPrefChanged } = applySettings(msg.settings);
 
       if (!settings.enabled) {
         setNativeCaptionHidden(false);
         if (subtitleBox) subtitleBox.classList.add("dg-it-hidden");
         statusLabel = "Disabled";
         reportStatusToBackground();
-      } else if (prev.enabled !== settings.enabled && currentVideoId) {
+      } else if (enabledChanged && currentVideoId) {
         checkCurrentVideoWithService(null);
       } else if (trackPrefChanged && currentVideoId && isItalianConfirmed) {
         const track = pickItalianTrack(discoveredTracks);
         if (track) {
           rawEvents = [];
           sentences = [];
-          glossByIndex.clear();
-          inFlightBatches.clear();
+          invalidateGlosses();
+          clickedWordGlosses.clear();
           activeTrackLabel = "";
           postToPage("LOAD_TRACK", { videoId: currentVideoId, track });
         }
-      } else if (segChanged && rawEvents.length > 0) {
-        sentences = buildSentences(rawEvents);
-        glossByIndex.clear();
-        inFlightBatches.clear();
-        lastRenderedKey = "";
-        renderCurrentCue();
-      } else if (glossChanged) {
-        glossByIndex.clear();
-        inFlightBatches.clear();
-        lastRenderedKey = "";
-        renderCurrentCue();
       } else {
-        lastRenderedKey = "";
         renderCurrentCue();
       }
       sendResponse({ ok: true });

@@ -1,6 +1,4 @@
-use std::io;
-
-use crate::process_enforcer::{enumerate_processes, query_process_image_path, terminate_process_pid};
+use crate::process_enforcer::{terminate_process_pid, ProcessSnapshot};
 
 /// Steam client helpers and redistributables that must NEVER be counted as active games
 /// or terminated by the Steam gameplay timer.
@@ -92,13 +90,12 @@ impl SteamGameTracker {
     /// Detects an actively running Steam game across `\steamapps\common\` processes
     /// and loaded `HKEY_USERS\<SID>\Software\Valve\Steam\RunningAppID` keys.
     /// Never counts or collects `steam.exe` / `steamwebhelper.exe`.
-    pub fn poll(&mut self) -> io::Result<Option<ActiveSteamGame>> {
+    pub fn poll(&mut self, snapshot: &ProcessSnapshot) -> Option<ActiveSteamGame> {
         let self_pid = std::process::id();
-        let procs = enumerate_processes()?;
         let mut game_pids: Vec<(u32, String)> = Vec::new();
         let mut folder_name: Option<String> = None;
 
-        for p in procs {
+        for p in snapshot.procs() {
             if p.pid == 0 || p.pid == self_pid {
                 continue;
             }
@@ -106,14 +103,14 @@ impl SteamGameTracker {
             if IGNORED_GAME_EXES.contains(&exe_lower.as_str()) {
                 continue;
             }
-            let Some(path) = query_process_image_path(p.pid) else {
+            let Some(path) = snapshot.image_path(p.pid) else {
                 continue;
             };
             if let Some(folder) = extract_steam_game_folder(&path) {
                 if folder_name.is_none() {
                     folder_name = Some(folder);
                 }
-                game_pids.push((p.pid, p.exe_name));
+                game_pids.push((p.pid, p.exe_name.clone()));
             }
         }
 
@@ -139,7 +136,7 @@ impl SteamGameTracker {
         };
 
         self.current_game_name = active.as_ref().map(|g| g.game_name.clone());
-        Ok(active)
+        active
     }
 
     /// Terminates only the detected game executable PIDs (never `steam.exe`).

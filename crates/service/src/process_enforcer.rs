@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -539,7 +541,36 @@ where
     }
 }
 
-pub trait ProcessBackend: Send + Sync {
+/// Running processes captured once per poll tick and shared by every watcher, so the
+/// process list and each image path are queried only once.
+pub struct ProcessSnapshot {
+    procs: Vec<ProcessEntry>,
+    image_paths: RefCell<HashMap<u32, Option<String>>>,
+}
+
+impl ProcessSnapshot {
+    pub fn capture() -> io::Result<Self> {
+        Ok(Self {
+            procs: enumerate_processes()?,
+            image_paths: RefCell::new(HashMap::new()),
+        })
+    }
+
+    pub fn procs(&self) -> &[ProcessEntry] {
+        &self.procs
+    }
+
+    pub fn image_path(&self, pid: u32) -> Option<String> {
+        self.image_paths
+            .borrow_mut()
+            .entry(pid)
+            .or_insert_with(|| query_process_image_path(pid))
+            .clone()
+    }
+}
+
+pub trait ProcessBackend {
+    #[cfg(test)]
     fn enumerate(&self) -> io::Result<Vec<ProcessEntry>>;
     fn query_image_path(&self, pid: u32) -> Option<String>;
     fn file_exists(&self, path: &Path) -> bool;
@@ -549,31 +580,19 @@ pub trait ProcessBackend: Send + Sync {
     fn terminate(&self, pid: u32) -> io::Result<()>;
 }
 
-pub struct WinProcessBackend {
-    pe_cache: Mutex<PeMetaCache>,
+struct WinProcessBackend<'a> {
+    snapshot: &'a ProcessSnapshot,
+    pe_cache: &'a Mutex<PeMetaCache>,
 }
 
-impl Default for WinProcessBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WinProcessBackend {
-    pub fn new() -> Self {
-        Self {
-            pe_cache: Mutex::new(PeMetaCache::default()),
-        }
-    }
-}
-
-impl ProcessBackend for WinProcessBackend {
+impl ProcessBackend for WinProcessBackend<'_> {
+    #[cfg(test)]
     fn enumerate(&self) -> io::Result<Vec<ProcessEntry>> {
-        enumerate_processes()
+        Ok(self.snapshot.procs().to_vec())
     }
 
     fn query_image_path(&self, pid: u32) -> Option<String> {
-        query_process_image_path(pid)
+        self.snapshot.image_path(pid)
     }
 
     fn file_exists(&self, path: &Path) -> bool {
@@ -598,7 +617,7 @@ pub struct ProcessEnforcer {
     last_terminated: Option<String>,
     last_status: String,
     heuristic_alerts: Vec<String>,
-    win_backend: Arc<WinProcessBackend>,
+    pe_cache: Arc<Mutex<PeMetaCache>>,
 }
 
 impl ProcessEnforcer {
@@ -623,7 +642,7 @@ impl ProcessEnforcer {
             last_terminated: None,
             last_status,
             heuristic_alerts: Vec::new(),
-            win_backend: Arc::new(WinProcessBackend::new()),
+            pe_cache: Arc::new(Mutex::new(PeMetaCache::default())),
         }
     }
 
@@ -638,28 +657,32 @@ impl ProcessEnforcer {
 
     pub fn poll(
         &mut self,
+        snapshot: &ProcessSnapshot,
         paused: bool,
         youtube_guard_enabled: bool,
         extra_blocked: &[String],
         allowed_processes: &[String],
-    ) -> io::Result<Vec<TerminatedProcessEvent>> {
+    ) -> Vec<TerminatedProcessEvent> {
         let mut events = Vec::new();
         if paused {
             self.last_status = "paused (enforcement suspended)".to_string();
-            return Ok(events);
+            return events;
         }
 
-        let backend = Arc::clone(&self.win_backend);
-        let procs = backend.enumerate()?;
+        let pe_cache = Arc::clone(&self.pe_cache);
+        let backend = WinProcessBackend {
+            snapshot,
+            pe_cache: &pe_cache,
+        };
         self.evaluate_procs(
-            &*backend,
-            &procs,
+            &backend,
+            snapshot.procs(),
             youtube_guard_enabled,
             extra_blocked,
             allowed_processes,
             &mut events,
         );
-        Ok(events)
+        events
     }
 
     #[cfg(test)]
@@ -865,7 +888,7 @@ pub(crate) fn query_process_image_path(pid: u32) -> Option<String> {
     if handle.is_null() {
         return None;
     }
-    let mut buf = vec![0u16; 1024];
+    let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
     unsafe {

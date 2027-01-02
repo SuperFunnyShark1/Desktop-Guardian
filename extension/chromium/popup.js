@@ -1,7 +1,8 @@
-const api = typeof browser !== "undefined" ? browser : chrome;
+const api = typeof chrome !== "undefined" ? chrome : browser;
 
 let currentSettings = null;
 let activeTabId = null;
+let saveCounter = 0;
 
 function setBadge(text, cls) {
   const el = document.getElementById("conn-badge");
@@ -67,6 +68,8 @@ function loadState() {
         setBadge("Service Offline", "err");
         document.getElementById("video-status").textContent =
           (res && res.error) || "Cannot reach Desktop Guardian service";
+        // Controls can't be saved until settings are loaded: keep trying while open.
+        setTimeout(loadState, 2000);
         return;
       }
 
@@ -74,6 +77,9 @@ function loadState() {
       currentSettings = res.data.settings;
       renderSettings();
       updateOffsetDisplay(0);
+      // Without the dictionary and the AI model most words simply have no translation.
+      document.getElementById("dict-warning").hidden =
+        !!res.data.lexicon_loaded || !!res.data.opus_mt_available;
 
       if (activeTabId !== null && tab && tab.url && tab.url.includes("youtube.com")) {
         api.tabs.sendMessage(activeTabId, { type: "DG_QUERY_TAB_STATE" }, (tabRes) => {
@@ -96,14 +102,27 @@ function loadState() {
 }
 
 function saveSettingsPatch(patch) {
-  if (!currentSettings) return;
+  if (!currentSettings) {
+    setBadge("Not saved", "err");
+    return;
+  }
   const next = { ...currentSettings, ...patch };
   currentSettings = next;
+  const saveId = ++saveCounter;
   api.runtime.sendMessage({ type: "DG_UPDATE_SETTINGS", settings: next }, (res) => {
-    if (res && res.ok && res.data && res.data.settings) {
-      currentSettings = res.data.settings;
-      renderSettings();
+    const failed = api.runtime.lastError || !res || !res.ok || !res.data || !res.data.settings;
+    // A newer change is already on its way: its reply decides what is shown.
+    if (saveId !== saveCounter) return;
+    if (failed) {
+      setBadge("Not saved", "err");
+      document.getElementById("video-status").textContent =
+        (res && res.error) || "Settings could not be saved";
+      loadState();
+      return;
     }
+    setBadge("Connected", "ok");
+    currentSettings = res.data.settings;
+    renderSettings();
   });
 }
 

@@ -4,7 +4,7 @@
 //! All Marian token IDs (`decoder_start_token_id`, `eos_token_id`, `pad_token_id`,
 //! `unk_token_id`, `vocab_size`) are read strictly from `opus_config.json`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -126,18 +126,39 @@ fn default_true() -> bool {
     true
 }
 
+/// Character trie stored as one shared edge table: a vocabulary has far more nodes than
+/// branches, so a separate `HashMap` per node would waste most of its memory.
 #[derive(Debug, Clone)]
-struct TrieNode {
-    children: HashMap<char, usize>,
-    entry: Option<(i64, f64, u8)>, // (marian_id, score, piece_type)
+struct PieceTrie {
+    edges: HashMap<(u32, char), u32>,
+    /// `(marian_id, score)` of the piece ending at each node.
+    entries: Vec<Option<(i64, f64)>>,
 }
 
-impl TrieNode {
+impl PieceTrie {
+    const ROOT: u32 = 0;
+
     fn new() -> Self {
         Self {
-            children: HashMap::new(),
-            entry: None,
+            edges: HashMap::new(),
+            entries: vec![None],
         }
+    }
+
+    fn child(&self, node: u32, ch: char) -> Option<u32> {
+        self.edges.get(&(node, ch)).copied()
+    }
+
+    fn insert_path(&mut self, piece: &str) -> u32 {
+        let mut cur = Self::ROOT;
+        for ch in piece.chars() {
+            let fresh = self.entries.len() as u32;
+            cur = *self.edges.entry((cur, ch)).or_insert(fresh);
+            if cur == fresh {
+                self.entries.push(None);
+            }
+        }
+        cur
     }
 }
 
@@ -152,7 +173,7 @@ pub struct UnigramTokenizer {
     eos_id: i64,
     pad_id: i64,
     min_score: f64,
-    trie: Vec<TrieNode>,
+    trie: PieceTrie,
 }
 
 impl UnigramTokenizer {
@@ -168,7 +189,8 @@ impl UnigramTokenizer {
     }
 
     pub fn from_data(data: SourceUnigramData) -> Self {
-        let mut trie = vec![TrieNode::new()];
+        let mut trie = PieceTrie::new();
+        let mut user_defined_nodes: HashSet<u32> = HashSet::new();
         let mut min_score = 0.0_f64;
 
         for p in &data.pieces {
@@ -179,36 +201,26 @@ impl UnigramTokenizer {
                 if p.piece.is_empty() {
                     continue;
                 }
-                let mut cur = 0usize;
-                for ch in p.piece.chars() {
-                    let next = if let Some(&idx) = trie[cur].children.get(&ch) {
-                        idx
-                    } else {
-                        let idx = trie.len();
-                        trie.push(TrieNode::new());
-                        trie[cur].children.insert(ch, idx);
-                        idx
-                    };
-                    cur = next;
-                }
-                let score = if p.piece_type == SP_TYPE_USER_DEFINED {
-                    0.0
-                } else {
-                    p.score
-                };
+                let node = trie.insert_path(&p.piece);
+                let is_user_defined = p.piece_type == SP_TYPE_USER_DEFINED;
+                let score = if is_user_defined { 0.0 } else { p.score };
                 // Keep highest-scoring piece on rare duplicate strings.
-                match trie[cur].entry {
-                    Some((_, prev_score, prev_type))
-                        if prev_type == SP_TYPE_USER_DEFINED
-                            || (p.piece_type != SP_TYPE_USER_DEFINED && prev_score >= score) => {}
-                    _ => {
-                        trie[cur].entry = Some((p.id, score, p.piece_type));
+                let keep_previous = trie.entries[node as usize].is_some_and(|(_, prev_score)| {
+                    user_defined_nodes.contains(&node) || (!is_user_defined && prev_score >= score)
+                });
+                if !keep_previous {
+                    trie.entries[node as usize] = Some((p.id, score));
+                    if is_user_defined {
+                        user_defined_nodes.insert(node);
                     }
                 }
             } else if p.piece_type == SP_TYPE_UNKNOWN && p.score < min_score {
                 min_score = p.score;
             }
         }
+
+        trie.edges.shrink_to_fit();
+        trie.entries.shrink_to_fit();
 
         Self {
             add_dummy_prefix: data.add_dummy_prefix,
@@ -301,15 +313,15 @@ impl UnigramTokenizer {
                 continue;
             }
 
-            let mut node = 0usize;
+            let mut node = PieceTrie::ROOT;
             let mut has_single_char = false;
 
             for end in start..n {
-                let Some(&next) = self.trie[node].children.get(&chars[end]) else {
+                let Some(next) = self.trie.child(node, chars[end]) else {
                     break;
                 };
                 node = next;
-                if let Some((id, score, _piece_type)) = self.trie[node].entry {
+                if let Some((id, score)) = self.trie.entries[node as usize] {
                     if end == start {
                         has_single_char = true;
                     }

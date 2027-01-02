@@ -1,6 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 use shared::schema::unix_now_secs;
@@ -16,6 +19,9 @@ use crate::youtube_guard::YoutubeGuardEngine;
 
 const MAX_MEMORY_CACHE_ENTRIES: usize = 1024;
 const MAX_SQLITE_CACHE_ENTRIES: i64 = 10_000;
+/// Counting rows scans the whole index, so only check the bound every N inserts.
+const CACHE_BOUND_CHECK_EVERY: u32 = 256;
+const MAX_CLICK_YIELD: Duration = Duration::from_secs(10);
 
 /// Optional translator callback (wired to `YoutubeGuardEngine::translate_it_to_en` in live mode).
 pub type ContextualTranslator = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
@@ -875,7 +881,34 @@ pub struct SubtitleEngine {
     cache_conn: Option<Mutex<Connection>>,
     mem_cache: Mutex<MemoryCache>,
     context_en_cache: Mutex<HashMap<String, String>>,
+    /// Clicked words currently waiting for a translation; subtitle batches let them go first.
+    pending_clicks: Arc<AtomicUsize>,
+    cache_writes: AtomicU32,
     telemetry: Mutex<RuntimeTelemetry>,
+}
+
+/// Marks a clicked word as waiting for as long as it is alive.
+struct PendingClick<'a>(&'a AtomicUsize);
+
+impl<'a> PendingClick<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PendingClick<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Lets clicked words use the (single) translation model before the next batch step.
+fn yield_to_clicks(pending: &AtomicUsize) {
+    let deadline = Instant::now() + MAX_CLICK_YIELD;
+    while pending.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Resolves `subtitles/it_en_lexicon.sqlite` beside `guard-service.exe`, in repo
@@ -949,6 +982,8 @@ impl SubtitleEngine {
             cache_conn,
             mem_cache: Mutex::new(MemoryCache::default()),
             context_en_cache: Mutex::new(HashMap::new()),
+            pending_clicks: Arc::new(AtomicUsize::new(0)),
+            cache_writes: AtomicU32::new(0),
             telemetry: Mutex::new(RuntimeTelemetry::default()),
         }
     }
@@ -1500,7 +1535,10 @@ impl SubtitleEngine {
                         "INSERT OR REPLACE INTO gloss_cache(cache_key, result_json, updated_at) VALUES (?1, ?2, ?3)",
                         rusqlite::params![&key, &json, now],
                     );
-                    // Opportunistic bound check
+                    let writes = self.cache_writes.fetch_add(1, Ordering::Relaxed);
+                    if writes % CACHE_BOUND_CHECK_EVERY != 0 {
+                        return;
+                    }
                     if let Ok(count) =
                         conn.query_row("SELECT COUNT(*) FROM gloss_cache", [], |r| r.get::<_, i64>(0))
                     {
@@ -1530,6 +1568,7 @@ impl SubtitleEngine {
         use_contextual_ai: bool,
         translator: Option<&ContextualTranslator>,
     ) -> Result<GlossedWordSpan, String> {
+        let _pending = PendingClick::new(&self.pending_clicks);
         let text: String = sentence_text.trim().chars().take(MAX_SENTENCE_CHARS).collect();
         if text.is_empty() {
             return Err("empty sentence".to_string());
@@ -1605,7 +1644,27 @@ impl SubtitleEngine {
         eff_settings.session_seed = seed;
         eff_settings.prefer_content_words = prefer_content;
         eff_settings.show_full_sentence_on_hover = want_full_en;
-        let opts_fp = eff_settings.options_fingerprint();
+        // Glosses found without the AI model, or with a different lexicon, are cached
+        // separately so they never stand in for a better result that is possible now.
+        let sources = ((self.lexicon_lemmas as u64) << 2) | (u64::from(translator.is_some()) << 1) | 1;
+        let opts_fp =
+            eff_settings.options_fingerprint() ^ sources.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+        let translation_failed = Arc::new(AtomicBool::new(false));
+        let batch_translator: Option<ContextualTranslator> = translator.map(|tr| {
+            let tr = Arc::clone(tr);
+            let pending = Arc::clone(&self.pending_clicks);
+            let failed = Arc::clone(&translation_failed);
+            Arc::new(move |text: &str| {
+                yield_to_clicks(&pending);
+                let res = tr(text);
+                if res.is_err() {
+                    failed.store(true, Ordering::SeqCst);
+                }
+                res
+            }) as ContextualTranslator
+        });
+        let translator = batch_translator.as_ref();
 
         let batch: Vec<(u32, String)> = sentences
             .iter()
@@ -1676,6 +1735,7 @@ impl SubtitleEngine {
                 continue;
             }
 
+            translation_failed.store(false, Ordering::SeqCst);
             let tokens = tokenize_italian_candidates(text);
             let order = choose_candidate_order(&tokens, video_id, *sent_idx, seed, prefer_content);
 
@@ -1756,7 +1816,10 @@ impl SubtitleEngine {
                 full_english,
             };
 
-            self.put_cached(cache_key, &result);
+            // A failed translation is usually temporary: don't make its result permanent.
+            if !translation_failed.load(Ordering::SeqCst) {
+                self.put_cached(cache_key, &result);
+            }
             out.push(result);
         }
 
@@ -2050,5 +2113,54 @@ mod tests {
         assert_eq!(clicked_bldg.source, "opus_ctx_aligned");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_glosses_are_not_reused_once_the_translator_works() {
+        let (eng, dir) = test_engine();
+        let mut settings = SubtitleSettings::default();
+        settings.gloss_words_per_sentence = 3;
+        // Invented words: no lexicon can know them, only the translator can gloss them.
+        let input = [SubtitleSentenceInput {
+            sentence_index: 0,
+            text: "Zorbalo frignetta squimpolo.".to_string(),
+        }];
+        let gloss = |tr: Option<&ContextualTranslator>| {
+            eng.gloss_sentences(
+                "dQw4w9WgXcQ", &input, &[], &[], &settings, None, None, false, tr,
+            )[0]
+            .glossed_words
+            .len()
+        };
+        let failing: ContextualTranslator = Arc::new(|_: &str| Err("still loading".to_string()));
+        let working: ContextualTranslator = Arc::new(|text: &str| {
+            Ok(match text {
+                "zorbalo" => "one",
+                "frignetta" => "two",
+                "squimpolo" => "three",
+                _ => "",
+            }
+            .to_string())
+        });
+
+        assert_eq!(gloss(None), 0);
+        assert_eq!(gloss(Some(&failing)), 0);
+        assert_eq!(gloss(Some(&working)), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batches_wait_for_pending_clicks() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        yield_to_clicks(&counter); // returns immediately when nothing is pending
+        let click = PendingClick::new(&counter);
+        let waiting = Arc::clone(&counter);
+        let batch = thread::spawn(move || yield_to_clicks(&waiting));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!batch.is_finished());
+        drop(click);
+        batch.join().unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }

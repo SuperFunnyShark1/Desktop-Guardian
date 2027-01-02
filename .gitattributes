@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Verified by SHA-256 (bundle.json): must be byte-identical on every platform
+catguard_pipeline/**/rules.toml text eol=lf
+catguard_pipeline/**/*.json text eol=lf

@@ -1,15 +1,19 @@
 // Desktop Guardian — Italian Learning Subtitles Background Bridge
 // Bridges YouTube content scripts and popup to guard-ext-host.exe via Native Messaging.
 
-const api = typeof browser !== "undefined" ? browser : chrome;
+const api = typeof chrome !== "undefined" ? chrome : browser;
 const NATIVE_HOST_NAME = "com.desktopguardian.subtitles";
-const SETTINGS_POLL_MS = 10000;
+// Poll quickly while an Italian video is open so GUI changes show up on screen promptly.
+const ACTIVE_POLL_MS = 3000;
+const IDLE_POLL_MS = 10000;
 
 let nativePort = null;
 let reqCounter = 1;
 const pending = new Map();
 let cachedSettings = null;
 let cachedSettingsJson = "";
+let settingsRequestId = 0;
+let lastPollAt = 0;
 let lastHostError = null;
 const tabVideoState = new Map();
 
@@ -98,6 +102,20 @@ function sendNative(payload, timeoutMs = 15000) {
   });
 }
 
+// The native host answers slow requests out of order, so a reply may carry settings that
+// were read before a newer update. Only accept settings from the most recently sent
+// request; stale replies are rewritten to the current settings.
+function acceptSettings(res) {
+  if (!res || !res.ok || !res.data || !res.data.settings) return;
+  const requestId = Number(res.id) || 0;
+  if (requestId < settingsRequestId && cachedSettings) {
+    res.data.settings = cachedSettings;
+    return;
+  }
+  settingsRequestId = requestId;
+  broadcastSettingsIfChanged(res.data.settings);
+}
+
 function broadcastSettingsIfChanged(settings) {
   if (!settings || typeof settings !== "object") return;
   const serialized = JSON.stringify(settings);
@@ -121,6 +139,7 @@ function broadcastSettingsIfChanged(settings) {
 }
 
 async function pollSettingsHeartbeat() {
+  lastPollAt = Date.now();
   const res = await sendNative(
     {
       type: "ping",
@@ -129,14 +148,15 @@ async function pollSettingsHeartbeat() {
     },
     5000
   );
-  if (res && res.ok && res.data && res.data.settings) {
-    broadcastSettingsIfChanged(res.data.settings);
-  }
+  acceptSettings(res);
 }
 
 setInterval(() => {
-  void pollSettingsHeartbeat();
-}, SETTINGS_POLL_MS);
+  const watching = Array.from(tabVideoState.values()).some((t) => t.isItalian);
+  if (watching || Date.now() - lastPollAt >= IDLE_POLL_MS - 500) {
+    void pollSettingsHeartbeat();
+  }
+}, ACTIVE_POLL_MS);
 
 // Initial ping on worker startup
 void pollSettingsHeartbeat();
@@ -159,10 +179,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sample_text: message.sampleText || null,
           browser: detectBrowserName(),
         });
+        acceptSettings(res);
         if (res && res.ok && res.data) {
-          if (res.data.settings) {
-            broadcastSettingsIfChanged(res.data.settings);
-          }
           if (tabId !== null) {
             tabVideoState.set(tabId, {
               videoId: message.videoId,
@@ -193,7 +211,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 : null,
             include_full_english: !!message.includeFullEnglish,
           },
-          25000
+          60000
         );
         sendResponse(res);
         return;
@@ -211,7 +229,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
             context_before: message.contextBefore || [],
             context_after: message.contextAfter || [],
           },
-          15000
+          20000
         );
         sendResponse(res);
         return;
@@ -219,9 +237,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case "DG_GET_STATUS": {
         const res = await sendNative({ type: "get_status" }, 6000);
-        if (res && res.ok && res.data && res.data.settings) {
-          broadcastSettingsIfChanged(res.data.settings);
-        }
+        acceptSettings(res);
         let activeTabState = null;
         if (typeof message.tabId === "number") {
           activeTabState = tabVideoState.get(message.tabId) || null;
@@ -235,18 +251,14 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           type: "update_settings",
           settings: message.settings,
         });
-        if (res && res.ok && res.data && res.data.settings) {
-          broadcastSettingsIfChanged(res.data.settings);
-        }
+        acceptSettings(res);
         sendResponse(res);
         return;
       }
 
       case "DG_RESHUFFLE": {
         const res = await sendNative({ type: "reshuffle" });
-        if (res && res.ok && res.data && res.data.settings) {
-          broadcastSettingsIfChanged(res.data.settings);
-        }
+        acceptSettings(res);
         sendResponse(res);
         return;
       }

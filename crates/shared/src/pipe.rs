@@ -3,7 +3,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,8 @@ use crate::ipc::{RequestEnvelope, ResponseEnvelope};
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const PIPE_BUF_SIZE: u32 = 8192;
 const MAX_CONCURRENT_CLIENTS: usize = 16;
-const ACCEPT_POLL_MS: u32 = 250;
+/// Stop requests wake the accept loop via `wake_pipe_server`; this is only the fallback.
+const ACCEPT_POLL_MS: u32 = 1_000;
 pub const DEFAULT_IO_TIMEOUT_MS: u32 = 5_000;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -68,11 +69,20 @@ fn create_manual_event() -> io::Result<HandleGuard> {
 }
 
 fn read_line_sync(handle: HANDLE) -> io::Result<String> {
+    // Each connection carries exactly one response, so reading past the newline is fine.
     let mut data = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 4096];
     loop {
         let mut read = 0u32;
-        let ok = unsafe { ReadFile(handle, byte.as_mut_ptr(), 1, &mut read, ptr::null_mut()) };
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut read,
+                ptr::null_mut(),
+            )
+        };
         if ok == 0 {
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
@@ -83,15 +93,17 @@ fn read_line_sync(handle: HANDLE) -> io::Result<String> {
         if read == 0 {
             break;
         }
-        if byte[0] == b'\n' {
-            break;
-        }
-        data.push(byte[0]);
+        let slice = &chunk[..read as usize];
+        let newline = slice.iter().position(|&b| b == b'\n');
+        data.extend_from_slice(&slice[..newline.unwrap_or(slice.len())]);
         if data.len() > MAX_MESSAGE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "IPC message exceeded maximum size",
             ));
+        }
+        if newline.is_some() {
+            break;
         }
     }
     String::from_utf8(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -582,8 +594,9 @@ impl Drop for PipeSecurityDescriptor {
 }
 
 fn create_pipe_instance(wide_name: &[u16], is_first: bool) -> io::Result<HandleGuard> {
-    let sddl = build_pipe_sddl();
-    let sd = PipeSecurityDescriptor::from_sddl(&sddl)?;
+    // The process identity never changes, so query the token only once.
+    static SDDL: OnceLock<String> = OnceLock::new();
+    let sd = PipeSecurityDescriptor::from_sddl(SDDL.get_or_init(build_pipe_sddl))?;
     let sa = sd.as_security_attributes();
     let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if is_first {

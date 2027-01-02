@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -342,7 +342,8 @@ fn prob_to_bps(prob: Option<f32>) -> Option<u16> {
 pub struct YoutubeGuardEngine {
     state: RwLock<EngineInitState>,
     runtime: Mutex<YoutubeRuntimeStats>,
-    fallback_lang_detector: Arc<LinguaLanguageDetector>,
+    /// Only built when text must be classified before (or without) the live pipeline.
+    fallback_lang_detector: OnceLock<LinguaLanguageDetector>,
     log_fn: LogCallback,
 }
 
@@ -364,7 +365,7 @@ impl YoutubeGuardEngine {
         let engine = Arc::new(Self {
             state: RwLock::new(initial),
             runtime: Mutex::new(YoutubeRuntimeStats::default()),
-            fallback_lang_detector: Arc::new(LinguaLanguageDetector::with_defaults()),
+            fallback_lang_detector: OnceLock::new(),
             log_fn,
         });
 
@@ -660,7 +661,9 @@ impl YoutubeGuardEngine {
                 return live.lang_detector.detect(text);
             }
         }
-        self.fallback_lang_detector.detect(text)
+        self.fallback_lang_detector
+            .get_or_init(LinguaLanguageDetector::with_defaults)
+            .detect(text)
     }
 
     pub fn is_opus_mt_available(&self) -> bool {

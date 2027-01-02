@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use dns_check::{detect_active_dns, DnsStatus};
 use doh_policy::{DohMode, DohPolicyManager, RegistryHive};
 use hosts_manager::{default_windows_hosts_path, write_atomic, HostsManager, HostsMode};
-use process_enforcer::{enumerate_processes, validate_block_exe_name, ProcessEnforcer};
+use process_enforcer::{validate_block_exe_name, ProcessEnforcer, ProcessSnapshot};
 use steam_cef::{
     detect_steam_install_dir, ensure_cef_debug_file, CefFileState, SteamCefWatcher,
     DEFAULT_STEAM_CEF_PORT,
@@ -49,7 +49,7 @@ use shared::quote_challenge::{
 use shared::schema::{unix_now_secs, BlocklistConfig, StandDownMode, StandDownState, SCHEMA_VERSION};
 use shared::service_info::{default_service_data_dir, SERVICE_NAME};
 use shared::steam_budget::SteamWatchBudget;
-use shared::subtitles::{SubtitleRuntimeStatus, SubtitleSettings};
+use shared::subtitles::{SubtitleRuntimeStatus, SubtitleSettings, MAX_SESSION_SEED};
 use shared::url_path::{is_hidden_default_url_path, normalize_url_path};
 use shared::youtube::{
     expand_effective_blocked_domains, YoutubeBudgetStatus, YoutubeWatchBudget,
@@ -899,7 +899,6 @@ impl GuardState {
         let paused = self.paused_until(now).is_some();
         self.sync_hosts(paused);
         self.sync_doh(paused);
-        self.dns = detect_active_dns();
     }
 
     fn poll_steam(&mut self) {
@@ -939,8 +938,10 @@ impl GuardState {
             }
         }
 
+        let snapshot = ProcessSnapshot::capture();
+
         if !self.no_steam_guard {
-        match self.steam_games.poll() {
+        match snapshot.as_ref().map(|snap| self.steam_games.poll(snap)) {
             Ok(Some(active_game)) => {
                 if !paused {
                     let was_blocking = self.steam_budget.status_at(budget_now, None).blocking_active;
@@ -1018,12 +1019,15 @@ impl GuardState {
                 ));
             }
         }
-        match self.processes.poll(
-            paused,
-            self.config.youtube_guard_enabled && !self.no_youtube_blocking,
-            &self.config.blocked_processes,
-            &self.config.allowed_processes,
-        ) {
+        match snapshot.as_ref().map(|snap| {
+            self.processes.poll(
+                snap,
+                paused,
+                self.config.youtube_guard_enabled && !self.no_youtube_blocking,
+                &self.config.blocked_processes,
+                &self.config.allowed_processes,
+            )
+        }) {
             Ok(events) => {
                 for ev in events {
                     let path_info = ev
@@ -1055,8 +1059,9 @@ impl GuardState {
         }
 
         if self.tray_sentinel.enabled() {
-            let tray_running = enumerate_processes()
-                .map(|procs| is_tray_process_running(&procs))
+            let tray_running = snapshot
+                .as_ref()
+                .map(|snap| is_tray_process_running(snap.procs()))
                 .unwrap_or(true);
             if self
                 .tray_sentinel
@@ -1735,6 +1740,7 @@ impl GuardState {
                 let next_seed = generate_nonce_hex()
                     .ok()
                     .and_then(|h| u64::from_str_radix(&h[..16], 16).ok())
+                    .map(|v| v & MAX_SESSION_SEED)
                     .filter(|&v| v != 0 && v != self.subtitle_settings.session_seed)
                     .unwrap_or_else(|| self.subtitle_settings.session_seed.wrapping_add(1).max(1));
                 self.subtitle_settings.session_seed = next_seed;
@@ -2114,13 +2120,19 @@ fn spawn_background_loop(
     process_interval: Duration,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let tick = Duration::from_millis(250);
+        // Sleeps until the next job is due; run_runtime unparks this thread on shutdown.
+        const MIN_WAIT: Duration = Duration::from_millis(250);
         let mut next_check = Instant::now() + check_interval;
         let mut next_steam = Instant::now() + steam_interval;
         let mut next_process = Instant::now() + process_interval;
 
         while !STOP_FLAG.load(Ordering::SeqCst) {
-            thread::sleep(tick);
+            let next_due = next_check.min(next_steam).min(next_process);
+            thread::park_timeout(
+                next_due
+                    .saturating_duration_since(Instant::now())
+                    .max(MIN_WAIT),
+            );
             if STOP_FLAG.load(Ordering::SeqCst) {
                 break;
             }
@@ -2133,9 +2145,15 @@ fn spawn_background_loop(
                 continue;
             }
 
+            // Spawns ipconfig: run it before taking the lock so status requests never wait for it.
+            let dns = do_check.then(detect_active_dns);
+
             if let Ok(mut guard) = state.lock() {
                 if do_check {
                     guard.run_integrity_check();
+                    if let Some(dns) = dns {
+                        guard.dns = dns;
+                    }
                     next_check = now + check_interval;
                 }
                 if do_steam {
@@ -2157,6 +2175,7 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
 
     let mut initial_state = GuardState::new(cfg)?;
     initial_state.run_integrity_check();
+    initial_state.dns = detect_active_dns();
     initial_state.poll_steam();
     initial_state.poll_processes();
 
@@ -2205,7 +2224,11 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
                     }
                     next_poll = Instant::now() + Duration::from_secs(NET_CLOCK_REFRESH_SECS);
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::park_timeout(
+                    next_poll
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(250)),
+                );
             }
         })
         .ok();
@@ -2514,8 +2537,10 @@ fn run_runtime(cfg: &ServiceConfig) -> io::Result<()> {
     });
 
     STOP_FLAG.store(true, Ordering::SeqCst);
+    bg_handle.thread().unpark();
     let _ = bg_handle.join();
     if let Some(h) = clock_handle {
+        h.thread().unpark();
         let _ = h.join();
     }
 

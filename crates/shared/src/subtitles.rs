@@ -213,6 +213,10 @@ pub const FONT_STACK_OPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Largest word-picking seed. The browser extension handles the seed as a JavaScript
+/// number, which is only exact up to 2^53 - 1.
+pub const MAX_SESSION_SEED: u64 = (1 << 53) - 1;
+
 impl Default for SubtitleSettings {
     fn default() -> Self {
         Self::from_preset(SubtitlePreset::DefaultClean)
@@ -340,6 +344,9 @@ impl SubtitleSettings {
         self.bottom_offset_pct = self.bottom_offset_pct.min(85);
         self.gloss_words_per_sentence = self.gloss_words_per_sentence.clamp(1, 10);
         self.gloss_percentage = self.gloss_percentage.clamp(5, 100);
+        if self.session_seed > MAX_SESSION_SEED {
+            self.session_seed = (self.session_seed & MAX_SESSION_SEED).max(1);
+        }
         self.text_color = sanitize_hex_color(&self.text_color, "#FFFFFF");
         self.gloss_color = sanitize_hex_color(&self.gloss_color, "#FFD166");
         self.bg_color = sanitize_hex_color(&self.bg_color, "#0B1018");
@@ -1201,6 +1208,21 @@ pub fn has_italian_caption_track(tracks: &[CaptionTrackMeta]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_session_seed_exact_in_javascript() {
+        let mut s = SubtitleSettings::default();
+        s.session_seed = u64::MAX;
+        s.normalize();
+        assert_eq!(s.session_seed, MAX_SESSION_SEED);
+        assert_eq!(s.session_seed as f64 as u64, s.session_seed);
+        s.session_seed = 1 << 60; // all low bits zero
+        s.normalize();
+        assert_eq!(s.session_seed, 1);
+        s.session_seed = 42;
+        s.normalize();
+        assert_eq!(s.session_seed, 42);
+    }
 
     #[test]
     fn tokenizes_elisions_and_skips_sound_tags_and_numbers() {

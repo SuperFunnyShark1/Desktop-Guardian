@@ -5,8 +5,17 @@
 //! length-prefixed UTF-8 JSON on stdin/stdout and bridges validated requests
 //! directly to `guard-service.exe` over `\\.\pipe\DesktopGuardian` (zero open
 //! TCP ports).
+//!
+//! Translation requests can take seconds, so they run off the main loop: one worker
+//! handles subtitle batches in order, while clicked words and video checks get their
+//! own short-lived thread. Settings, status and ping requests stay on the main loop
+//! and are therefore answered promptly and in order. The extension matches replies by
+//! `id`, so they may be written out of order.
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 use shared::ipc::{Request, RequestEnvelope, Response, DEFAULT_PIPE_NAME};
@@ -19,6 +28,10 @@ use shared::youtube::is_valid_youtube_video_id;
 
 /// Maximum incoming Native Messaging payload (64 KB, matching Named Pipe cap).
 pub const MAX_NATIVE_MSG_BYTES: usize = 64 * 1024;
+
+/// Clicked-word / video-check requests handled at the same time; the pipe server
+/// accepts 16 clients in total, shared with the tray, GUI and watchdog.
+const MAX_PARALLEL_REQUESTS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -288,17 +301,24 @@ fn validate_and_translate_request(req: HostRequest) -> Result<Request, (String, 
     }
 }
 
-fn dispatch_host_frame(pipe_name: &str, raw_bytes: &[u8]) -> HostEnvelopeOut {
-    let text = match std::str::from_utf8(raw_bytes) {
-        Ok(s) => s,
-        Err(e) => return HostEnvelopeOut::err(None, "invalid_utf8", format!("invalid UTF-8: {e}")),
-    };
-    let incoming: HostEnvelopeIn = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(e) => {
-            return HostEnvelopeOut::err(None, "invalid_json", format!("malformed request: {e}"))
-        }
-    };
+fn parse_host_frame(raw_bytes: &[u8]) -> Result<HostEnvelopeIn, HostEnvelopeOut> {
+    #[derive(Deserialize)]
+    struct IdOnly {
+        #[serde(default)]
+        id: Option<String>,
+    }
+
+    let text = std::str::from_utf8(raw_bytes).map_err(|e| {
+        HostEnvelopeOut::err(None, "invalid_utf8", format!("invalid UTF-8: {e}"))
+    })?;
+    serde_json::from_str(text).map_err(|e| {
+        // Echo the id when it is readable so the extension fails fast instead of timing out.
+        let id = serde_json::from_str::<IdOnly>(text).ok().and_then(|v| v.id);
+        HostEnvelopeOut::err(id, "invalid_json", format!("malformed request: {e}"))
+    })
+}
+
+fn dispatch_host_request(pipe_name: &str, incoming: HostEnvelopeIn) -> HostEnvelopeOut {
     let id = incoming.id;
     let ipc_req = match validate_and_translate_request(incoming.payload) {
         Ok(r) => r,
@@ -321,6 +341,115 @@ fn dispatch_host_frame(pipe_name: &str, raw_bytes: &[u8]) -> HostEnvelopeOut {
     }
 }
 
+/// Output side shared by the main loop and the worker threads.
+struct HostOutput<W: Write> {
+    writer: Mutex<W>,
+    closed: AtomicBool,
+}
+
+impl<W: Write> HostOutput<W> {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn send(&self, out: &HostEnvelopeOut) {
+        let mut bytes = match serde_json::to_vec(out) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        if bytes.len() > MAX_NATIVE_MSG_BYTES {
+            let too_big = HostEnvelopeOut::err(
+                out.id.clone(),
+                "response_too_large",
+                "response exceeded the native messaging size limit",
+            );
+            bytes = match serde_json::to_vec(&too_big) {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+        }
+        let written = match self.writer.lock() {
+            Ok(mut w) => write_native_message(&mut *w, &bytes).is_ok(),
+            Err(_) => false,
+        };
+        if !written {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Reads frames until EOF, answering each one through `dispatch`. Requests accepted
+/// before EOF are still answered unless the browser already closed its end.
+fn run_host<R, W, D>(reader: &mut R, writer: W, dispatch: D)
+where
+    R: Read,
+    W: Write + Send + 'static,
+    D: Fn(HostEnvelopeIn) -> HostEnvelopeOut + Send + Sync + 'static,
+{
+    let output = Arc::new(HostOutput {
+        writer: Mutex::new(writer),
+        closed: AtomicBool::new(false),
+    });
+    let dispatch = Arc::new(dispatch);
+
+    let (batch_tx, batch_rx) = mpsc::channel::<HostEnvelopeIn>();
+    let batch_worker = {
+        let output = Arc::clone(&output);
+        let dispatch = Arc::clone(&dispatch);
+        thread::spawn(move || {
+            for req in batch_rx {
+                if output.is_closed() {
+                    break;
+                }
+                output.send(&dispatch(req));
+            }
+        })
+    };
+    let mut parallel: Vec<JoinHandle<()>> = Vec::new();
+
+    while !output.is_closed() {
+        let raw = match read_native_message(reader) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(e) => {
+                output.send(&HostEnvelopeOut::err(None, "framing_error", e.to_string()));
+                break;
+            }
+        };
+        let req = match parse_host_frame(&raw) {
+            Ok(req) => req,
+            Err(reply) => {
+                output.send(&reply);
+                continue;
+            }
+        };
+        match req.payload {
+            HostRequest::GlossBatch { .. } => {
+                if let Err(mpsc::SendError(req)) = batch_tx.send(req) {
+                    output.send(&dispatch(req));
+                }
+            }
+            HostRequest::GlossWord { .. } | HostRequest::CheckVideo { .. } => {
+                parallel.retain(|h| !h.is_finished());
+                if parallel.len() >= MAX_PARALLEL_REQUESTS {
+                    output.send(&dispatch(req));
+                    continue;
+                }
+                let output = Arc::clone(&output);
+                let dispatch = Arc::clone(&dispatch);
+                parallel.push(thread::spawn(move || output.send(&dispatch(req))));
+            }
+            _ => output.send(&dispatch(req)),
+        }
+    }
+
+    drop(batch_tx);
+    let _ = batch_worker.join();
+    for handle in parallel {
+        let _ = handle.join();
+    }
+}
+
 fn resolve_pipe_name() -> String {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -335,31 +464,9 @@ fn resolve_pipe_name() -> String {
 
 fn main() {
     let pipe_name = resolve_pipe_name();
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-
-    loop {
-        match read_native_message(&mut reader) {
-            Ok(Some(raw)) => {
-                let out = dispatch_host_frame(&pipe_name, &raw);
-                if let Ok(bytes) = serde_json::to_vec(&out) {
-                    if write_native_message(&mut writer, &bytes).is_err() {
-                        break;
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let out = HostEnvelopeOut::err(None, "framing_error", e.to_string());
-                if let Ok(bytes) = serde_json::to_vec(&out) {
-                    let _ = write_native_message(&mut writer, &bytes);
-                }
-                break;
-            }
-        }
-    }
+    run_host(&mut io::stdin().lock(), io::stdout(), move |req| {
+        dispatch_host_request(&pipe_name, req)
+    });
 }
 
 #[cfg(test)]
@@ -394,5 +501,89 @@ mod tests {
             browser: None,
         };
         assert!(validate_and_translate_request(bad).is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_and_collect<D>(frames: &[&str], dispatch: D) -> Vec<HostEnvelopeOut>
+    where
+        D: Fn(HostEnvelopeIn) -> HostEnvelopeOut + Send + Sync + 'static,
+    {
+        let mut input = Vec::new();
+        for f in frames {
+            write_native_message(&mut input, f.as_bytes()).unwrap();
+        }
+        let out = SharedBuf::default();
+        run_host(&mut io::Cursor::new(input), out.clone(), dispatch);
+        let bytes = out.0.lock().unwrap().clone();
+        let mut cursor = io::Cursor::new(bytes);
+        let mut replies = Vec::new();
+        while let Some(raw) = read_native_message(&mut cursor).unwrap() {
+            replies.push(serde_json::from_slice(&raw).unwrap());
+        }
+        replies
+    }
+
+    const BATCH_1: &str =
+        r#"{"id":"b1","type":"gloss_batch","video_id":"dQw4w9WgXcQ","sentences":[]}"#;
+    const BATCH_2: &str =
+        r#"{"id":"b2","type":"gloss_batch","video_id":"dQw4w9WgXcQ","sentences":[]}"#;
+    const CLICK: &str = r#"{"id":"w","type":"gloss_word","video_id":"dQw4w9WgXcQ","sentence_index":0,"sentence_text":"Ciao","char_start":0,"char_end":4}"#;
+
+    #[test]
+    fn slow_batches_do_not_delay_clicks_or_settings() {
+        // The first batch only finishes once the click and the status request were
+        // dispatched, which can never happen if requests are handled one by one.
+        let (tx, rx) = mpsc::channel::<()>();
+        let rx = Mutex::new(rx);
+        let tx = Mutex::new(tx);
+        let replies = run_and_collect(
+            &[BATCH_1, BATCH_2, CLICK, r#"{"id":"s","type":"get_status"}"#],
+            move |req| {
+                let id = req.id.clone();
+                match req.payload {
+                    HostRequest::GlossBatch { .. } if id.as_deref() == Some("b1") => {
+                        for _ in 0..2 {
+                            rx.lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .expect("click/status were blocked behind the batch");
+                        }
+                    }
+                    HostRequest::GlossBatch { .. } => {}
+                    _ => tx.lock().unwrap().send(()).unwrap(),
+                }
+                HostEnvelopeOut::ok(id, serde_json::Value::Null)
+            },
+        );
+        let ids: Vec<_> = replies.iter().filter_map(|r| r.id.as_deref()).collect();
+        assert_eq!(ids.len(), 4, "every request must be answered: {ids:?}");
+        let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+        assert!(pos("b1") < pos("b2"), "batches must stay in order: {ids:?}");
+    }
+
+    #[test]
+    fn malformed_and_oversized_replies_keep_their_id() {
+        let replies = run_and_collect(
+            &[r#"{"id":"x","type":"nope"}"#, r#"{"id":"big","type":"get_status"}"#],
+            |req| {
+                HostEnvelopeOut::ok(req.id, serde_json::Value::from("a".repeat(MAX_NATIVE_MSG_BYTES)))
+            },
+        );
+        assert_eq!(replies[0].id.as_deref(), Some("x"));
+        assert_eq!(replies[0].error_code.as_deref(), Some("invalid_json"));
+        assert_eq!(replies[1].id.as_deref(), Some("big"));
+        assert_eq!(replies[1].error_code.as_deref(), Some("response_too_large"));
     }
 }

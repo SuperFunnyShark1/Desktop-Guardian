@@ -27,7 +27,7 @@ pub const EXT_HOST_EXE_NAME: &str = "guard-ext-host.exe";
 /// Current browser-extension version shipped in `extension/*/manifest.json`.
 /// `guard-gui.exe` / `guard-client.exe` warn when the connected browser runs an older copy
 /// (the browser must be told to Reload the unpacked extension after an update).
-pub const EXPECTED_EXTENSION_VERSION: &str = "1.1.0";
+pub const EXPECTED_EXTENSION_VERSION: &str = "1.2.0";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]

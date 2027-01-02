@@ -550,6 +550,9 @@ if (-not [string]::IsNullOrWhiteSpace($ResolvedSubtitlesDir)) {
                 }
             }
         }
+    if (-not (Test-Path -LiteralPath (Join-Path $ResolvedSubtitlesDir "it_en_lexicon.sqlite"))) {
+        Write-Warning "it_en_lexicon.sqlite not found: Italian subtitles can only translate about 200 common words. Run 'python scripts\build_it_en_lexicon.py' and install again."
+    }
 }
 
 if (-not [string]::IsNullOrWhiteSpace($ResolvedChallengesDir)) {

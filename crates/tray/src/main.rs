@@ -443,6 +443,7 @@ mod win_app {
             }
         }
         watcher_stop.store(true, Ordering::SeqCst);
+        watcher_handle.thread().unpark();
         let _ = watcher_handle.join();
         debug_log("guard-tray exited cleanly.");
     }

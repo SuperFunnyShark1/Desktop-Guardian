@@ -2371,12 +2371,14 @@ mod win_watcher {
                 }
             }
 
-            // Sleep in short slices so shutdown is responsive.
-            let mut slept = Duration::ZERO;
-            while slept < poll && !stop_flag.load(Ordering::SeqCst) {
-                let step = Duration::from_millis(100).min(poll - slept);
-                thread::sleep(step);
-                slept += step;
+            // The tray unparks this thread on shutdown, so one wait per poll is enough.
+            let wake_at = Instant::now() + poll;
+            while !stop_flag.load(Ordering::SeqCst) {
+                let left = wake_at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::park_timeout(left);
             }
         }
 

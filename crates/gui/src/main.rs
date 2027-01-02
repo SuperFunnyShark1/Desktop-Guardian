@@ -459,16 +459,17 @@ impl GuardGuiApp {
                     ));
                 }
                 WorkerEvent::SubtitleSettingsSaved(settings) => {
-                    self.subtitles_state.saving = false;
-                    self.subtitles_state.draft = settings;
-                    self.subtitles_state.synced_from_service = true;
+                    if let Some(settings) = self.subtitles_state.finish_save(settings) {
+                        self.worker
+                            .send(ipc_worker::WorkerCmd::UpdateSubtitleSettings { settings });
+                    }
                     self.subtitles_state.feedback = Some((
                         "Subtitle settings saved and synced to active YouTube tabs.".to_string(),
                         theme::STATUS_GREEN,
                     ));
                 }
                 WorkerEvent::SubtitleSettingsErr(msg) => {
-                    self.subtitles_state.saving = false;
+                    self.subtitles_state.fail_save();
                     self.subtitles_state.feedback = Some((msg, theme::STATUS_RED));
                 }
                 WorkerEvent::SubtitleTestDone(res) => {

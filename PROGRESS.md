@@ -308,3 +308,9 @@
   - Added `GlossCountMode` (`FixedCount` `1..=10` words or `Percentage` `5%..=100%` of phrase) with multi-span rendering (`glossed_words: Vec<GlossedWordSpan>`).
   - Made every word in the YouTube subtitle overlay clickable (`GlossWordInContext` / `DG_GLOSS_WORD`) to toggle its contextual English translation on demand.
   - Upgraded `SubtitleEngine` with **±2-sentence contextual AI translation** (`prev2 prev1 [current] next1 next2`) using the local bundled `Opus-MT` `it_en` model + irregular English verb-family alignment + differential masking fallback + context sentence caching.
+- **Phase 17c - Word Count / Click-to-Translate Fixes & Optimizations (extension `1.2.0`):**
+  - Root cause of "only 1 word" / "click shows nothing": without `subtitles/it_en_lexicon.sqlite` (gitignored, not packaged by `release.yml`) and the AI model only ~200 built-in words can be translated. The popup and `install.ps1` now warn about it.
+  - `rules.toml` was checked out with CRLF on Windows, so the CatGuard bundle failed its SHA-256 check and the AI translation never loaded. `.gitattributes` now pins the verified bundle files to LF.
+  - `guard-ext-host.exe` no longer handles requests one by one: clicks, settings and status are answered while subtitle batches are being translated. Batches are smaller (3 sentences), clicked words go first, and replies computed with old settings are dropped.
+  - Glosses found without the AI model, or after a failed translation, are no longer reused from the cache once a better result is possible. The GUI keeps edits made while a save is running.
+  - Optimizations: one process snapshot per tick shared by all watchers, `ipconfig` runs outside the state lock, background threads sleep until their next job, buffered pipe reads, lazy fallback language detector, compact Opus-MT tokenizer (15.4 -> 3.6 MB per language).
