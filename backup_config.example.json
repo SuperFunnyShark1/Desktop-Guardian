@@ -1,0 +1,8 @@
+{
+  "remotes": [
+    "gdrive:GuardianAssets",
+    "onedrive:GuardianAssets"
+  ],
+  "stagingDir": "$HOME\\Desktop\\guardian_cloud_archives",
+  "localSyncDirs": []
+}

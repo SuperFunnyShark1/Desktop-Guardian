@@ -57,3 +57,9 @@ subtitles/it_en_lexicon.sqlite
 subtitles/*.sqlite*
 native-host-*.json
 managed-extension-install.json
+
+# Local cloud backup config & rclone secrets
+backup_config.json
+rclone.conf
+rclone.conf.enc
+client_secret_*.json

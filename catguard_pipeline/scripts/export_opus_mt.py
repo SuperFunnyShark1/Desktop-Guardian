@@ -14,10 +14,12 @@ Environment hygiene:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -486,7 +488,29 @@ def export_pair(pair_name: str, src_lang: str, model_id: str, out_root: Path) ->
     return opus_cfg, parity_cases
 
 
+def maybe_pack_assets(no_pack: bool) -> None:
+    if no_pack:
+        return
+    repo_root = PIPELINE_ROOT.parent
+    pack_script = repo_root / "scripts" / "pack_assets.ps1"
+    if not pack_script.is_file():
+        return
+    print("\nUpdating cloud asset backup via pack_assets.ps1 (pass --no-pack to skip)...", flush=True)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(pack_script)],
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"WARNING: pack_assets.ps1 exited with code {res.returncode} (non-fatal).", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: Could not invoke pack_assets.ps1 (non-fatal): {exc}", file=sys.stderr)
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Export and quantize Helsinki-NLP Opus-MT models for catguard_core.")
+    ap.add_argument("--no-pack", action="store_true", help="Skip automatic pack_assets.ps1 cloud backup hook.")
+    args = ap.parse_args()
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     all_cases: List[Dict] = []
     for pair_name, src_lang, model_id in PAIRS:
@@ -506,6 +530,7 @@ def main() -> None:
         encoding="utf-8",
     )
     print(f"\nWrote {len(all_cases)} parity cases to {DEFAULT_PARITY_PATH}")
+    maybe_pack_assets(args.no_pack)
 
 
 if __name__ == "__main__":

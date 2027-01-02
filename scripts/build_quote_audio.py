@@ -564,6 +564,24 @@ def run_verify(quotes: List[dict]) -> int:
     return 0
 
 
+def maybe_pack_assets(no_pack: bool) -> None:
+    if no_pack:
+        return
+    pack_script = REPO_ROOT / "scripts" / "pack_assets.ps1"
+    if not pack_script.is_file():
+        return
+    print("\nUpdating cloud asset backup via pack_assets.ps1 (pass --no-pack to skip)...", flush=True)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(pack_script)],
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"WARNING: pack_assets.ps1 exited with code {res.returncode} (non-fatal).", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: Could not invoke pack_assets.ps1 (non-fatal): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Pre-render quote bank audio with Supertonic 3 (James / M2.json).")
     ap.add_argument("--sample-only", action="store_true", help="Generate 3 A/B sample clips at total_step 10, 12, 16.")
@@ -573,6 +591,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=None, help="Limit batch rendering to first N quotes (smoke test).")
     ap.add_argument("--resume", action="store_true", help="Skip already-rendered clips matching hash + settings.")
     ap.add_argument("--verify", action="store_true", help="Verify all clips exist, decode, >0.5s, SHA-256 match.")
+    ap.add_argument("--no-pack", action="store_true", help="Skip automatic pack_assets.ps1 cloud backup hook.")
     ap.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR, help="Local directory for pinned model weights.")
     args = ap.parse_args()
 
@@ -585,7 +604,10 @@ def main() -> int:
     ffmpeg = ensure_ffmpeg()
     if args.sample_only:
         return run_samples(quotes, args.model_dir, ffmpeg)
-    return run_batch(quotes, args.model_dir, ffmpeg, args.total_step, args.limit, args.resume, args.workers, args.intra_op_threads)
+    rc = run_batch(quotes, args.model_dir, ffmpeg, args.total_step, args.limit, args.resume, args.workers, args.intra_op_threads)
+    if rc == 0 and args.limit is None:
+        maybe_pack_assets(args.no_pack)
+    return rc
 
 
 if __name__ == "__main__":

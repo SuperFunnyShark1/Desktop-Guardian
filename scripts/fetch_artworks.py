@@ -403,9 +403,28 @@ def verify_manifest() -> int:
     return 0
 
 
+def maybe_pack_assets(no_pack: bool) -> None:
+    if no_pack:
+        return
+    pack_script = REPO_ROOT / "scripts" / "pack_assets.ps1"
+    if not pack_script.is_file():
+        return
+    print("\nUpdating cloud asset backup via pack_assets.ps1 (pass --no-pack to skip)...", flush=True)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(pack_script)],
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"WARNING: pack_assets.ps1 exited with code {res.returncode} (non-fatal).", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: Could not invoke pack_assets.ps1 (non-fatal): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify", action="store_true", help="Verify downloaded artworks against manifest.")
+    ap.add_argument("--no-pack", action="store_true", help="Skip automatic pack_assets.ps1 cloud backup hook.")
     args = ap.parse_args()
 
     if args.verify:
@@ -495,6 +514,7 @@ def main() -> int:
             removed += 1
     total_mb = sum(i["bytes"] for i in manifest_items) / (1024 * 1024)
     print(f"\nDone! {len(manifest_items)} artworks saved ({total_mb:.2f} MB, cleaned {removed} stale) -> {MANIFEST_PATH}")
+    maybe_pack_assets(args.no_pack)
     return 0
 
 

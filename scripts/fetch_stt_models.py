@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -264,6 +265,24 @@ def fetch_models(models_dir: Path, manifest_path: Path) -> int:
     return verify_against_manifest(models_dir, manifest_path)
 
 
+def maybe_pack_assets(no_pack: bool) -> None:
+    if no_pack:
+        return
+    pack_script = REPO_ROOT / "scripts" / "pack_assets.ps1"
+    if not pack_script.is_file():
+        return
+    print("\nUpdating cloud asset backup via pack_assets.ps1 (pass --no-pack to skip)...", flush=True)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(pack_script)],
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"WARNING: pack_assets.ps1 exited with code {res.returncode} (non-fatal).", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: Could not invoke pack_assets.ps1 (non-fatal): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Fetch and verify Moonshine v2 English + Silero VAD v5 models for guard-gui."
@@ -271,11 +290,15 @@ def main() -> int:
     ap.add_argument("--dir", type=Path, default=DEFAULT_MODELS_DIR, help="Target models directory.")
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="Manifest JSON path.")
     ap.add_argument("--verify", action="store_true", help="Verify existing files against manifest only.")
+    ap.add_argument("--no-pack", action="store_true", help="Skip automatic pack_assets.ps1 cloud backup hook.")
     args = ap.parse_args()
 
     if args.verify:
         return verify_against_manifest(args.dir, args.manifest)
-    return fetch_models(args.dir, args.manifest)
+    rc = fetch_models(args.dir, args.manifest)
+    if rc == 0:
+        maybe_pack_assets(args.no_pack)
+    return rc
 
 
 if __name__ == "__main__":

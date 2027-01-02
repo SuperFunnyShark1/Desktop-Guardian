@@ -87,12 +87,25 @@ if "%IS_PREBUILT%"=="0" (
     where cargo >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Rust/cargo not found on PATH.
-        echo Install Rust from https://rustup.rs/ or download a prebuilt release zip.
+        echo Install Rust:
+        echo   winget install --id Rustlang.Rustup -e
+        echo   rustup default stable-x86_64-pc-windows-msvc
+        echo Or download a prebuilt release zip.
         pause
         exit /b 1
     )
 
-    where link.exe >nul 2>&1
+    rustup target list --installed | findstr /I /C:"x86_64-pc-windows-msvc" >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] Rust target x86_64-pc-windows-msvc is not installed.
+        echo Run:
+        echo   rustup toolchain install stable-x86_64-pc-windows-msvc
+        echo   rustup default stable-x86_64-pc-windows-msvc
+        pause
+        exit /b 1
+    )
+
+    where cl.exe >nul 2>&1
     if errorlevel 1 (
         set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
         if exist "!VSWHERE!" (
@@ -104,6 +117,15 @@ if "%IS_PREBUILT%"=="0" (
                 call "!VS_PATH!\VC\Auxiliary\Build\vcvars64.bat" >nul
             )
         )
+    )
+
+    where cl.exe >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] MSVC compiler ^(cl.exe^) not found. Visual Studio 2022 Build Tools is required to build guard-gui.exe ^(local-stt^).
+        echo Install it with:
+        echo   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+        pause
+        exit /b 1
     )
 
     if "%FINAL_USER%"=="1" (
@@ -120,9 +142,9 @@ if "%IS_PREBUILT%"=="0" (
 )
 
 echo.
-echo Running scripts\install.ps1 %SOURCE_ARG% %INSTALL_FLAGS%
+echo Running scripts\install.ps1 %SOURCE_ARG% %INSTALL_FLAGS% %*
 echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%INSTALL_PS1%" %SOURCE_ARG% %INSTALL_FLAGS%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%INSTALL_PS1%" %SOURCE_ARG% %INSTALL_FLAGS% %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

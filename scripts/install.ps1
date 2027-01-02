@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs Desktop Guardian Windows services and tray icon.
 
@@ -77,6 +77,7 @@ param(
     [switch]$FinalUser,
     [switch]$Upgrade,
     [switch]$Harden,
+    [switch]$SkipRestoreAssets,
     [switch]$DryRun
 )
 
@@ -122,6 +123,48 @@ $SafeDnsServers = @{
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $RequiredBins = @("guard-service.exe", "guard-watchdog.exe", "guard-client.exe", "guard-ext-host.exe", "guard-tray.exe", "guard-gui.exe")
+
+# Auto-restore missing gitignored ML/media/lexicon assets when installing from source
+$IsSourceInstall = [string]::IsNullOrWhiteSpace($SourceDir) -or (-not (Test-Path -LiteralPath (Join-Path $SourceDir "guard-service.exe")))
+$RestoreAssetsScript = Join-Path $PSScriptRoot "restore_assets.ps1"
+if ($IsSourceInstall -and -not $SkipRestoreAssets -and (Test-Path -LiteralPath $RestoreAssetsScript)) {
+    $requiredAssetRel = @(
+        "catguard_pipeline\bundle\thumbnail_cnn.onnx",
+        "catguard_pipeline\bundle\text_encoder.onnx",
+        "catguard_pipeline\bundle\onnxruntime.dll",
+        "catguard_pipeline\bundle\translation\es_en\encoder_model.onnx",
+        "catguard_pipeline\bundle\translation\es_en\decoder_model.onnx",
+        "catguard_pipeline\bundle\translation\es_en\decoder_with_past_model.onnx",
+        "catguard_pipeline\bundle\translation\it_en\encoder_model.onnx",
+        "catguard_pipeline\bundle\translation\it_en\decoder_model.onnx",
+        "catguard_pipeline\bundle\translation\it_en\decoder_with_past_model.onnx",
+        "challenges\stt_models\silero_vad_v5.onnx",
+        "subtitles\it_en_lexicon.sqlite"
+    )
+    $missingAssets = @()
+    foreach ($ra in $requiredAssetRel) {
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $ra))) { $missingAssets += $ra }
+    }
+    $audioDirCheck = Join-Path $RepoRoot "challenges\audio"
+    if (-not (Test-Path -LiteralPath $audioDirCheck) -or ((Get-ChildItem -LiteralPath $audioDirCheck -Filter "*.ogg" -File -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {
+        $missingAssets += "challenges\audio\*.ogg"
+    }
+    $artDirCheck = Join-Path $RepoRoot "challenges\artworks"
+    if (-not (Test-Path -LiteralPath $artDirCheck) -or ((Get-ChildItem -LiteralPath $artDirCheck -Filter "*.webp" -File -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {
+        $missingAssets += "challenges\artworks\*.webp"
+    }
+    if ($missingAssets.Count -gt 0) {
+        if ($DryRun) {
+            Write-Host "[DryRun] Missing $($missingAssets.Count) gitignored asset item(s) — would invoke scripts\restore_assets.ps1"
+        } else {
+            Write-Host "[Install] Missing $($missingAssets.Count) gitignored asset item(s); running scripts\restore_assets.ps1 ..."
+            & $RestoreAssetsScript
+            if ($LASTEXITCODE -ne 0) {
+                throw "Automatic asset restore failed (exit $LASTEXITCODE). Pass -SkipRestoreAssets to continue without them."
+            }
+        }
+    }
+}
 $NativeHostName = "com.desktopguardian.subtitles"
 $ChromiumExtensionId = "fcbpmnpdhcfphpnmhimeflbccoagfhjj"
 $FirefoxExtensionId = "italian-subtitles@desktopguardian.local"

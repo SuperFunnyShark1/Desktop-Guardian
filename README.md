@@ -58,12 +58,12 @@ Desktop-Guardian/
 Double-click **`install.bat`** in the repository root (or inside an extracted release zip):
 
 1. Automatically requests Administrator elevation (UAC).
-2. If running from source and release executables are missing, loads Visual Studio Build Tools (`vcvars64.bat` via `vswhere.exe`) and runs `cargo build --release --workspace`.
+2. If running from source and release executables are missing, checks Rust (`x86_64-pc-windows-msvc`) and Visual Studio 2022 Build Tools (`cl.exe` via `vswhere.exe` / `vcvars64.bat`, printing exact install commands if absent), then runs `cargo build --release --workspace`.
 3. Prompts you to pick one of 3 simple installation versions (automatically upgrades any existing installation in place while preserving your settings and keys):
    - `[1]` **User Version — Full Protection** *(default, recommended)* — blocks YouTube (AI + 40m/6h), Steam (40m/6h), Web/SafeDNS/SafeSearch/Anti-Tor + Italian Subtitles; clean user build (no dev buttons or dev-skip)
    - `[2]` **User Version — No YouTube / Steam Blocking** — blocks Web/SafeDNS/SafeSearch/Anti-Tor + keeps Italian Subtitles AI active, without blocking YouTube or Steam; clean user build
    - `[3]` **Developer Version — Full Protection + Dev Tools** — same full protection as `[1]`, plus `[DEV TEST]` skip button and developer testing tools
-4. Copies binaries, `catguard_bundle/`, and the full official Microsoft `onnxruntime.dll` v1.20.1 (downloaded with SHA-256 verification if not already present locally), starts both services, and launches `guard-tray.exe`.
+4. Auto-restores any missing gitignored assets (`catguard_pipeline/bundle/*.onnx`, `onnxruntime.dll`, Opus-MT translation `.onnx`, `challenges/{audio,artworks,stt_models}`, `subtitles/it_en_lexicon.sqlite`) via `scripts\restore_assets.ps1` (pass `-SkipRestoreAssets` to skip), copies binaries/bundles, starts both services (UAC prompt), and launches `guard-tray.exe`.
 
 ## Quick Install on Any Windows 11 PC
 
@@ -95,7 +95,7 @@ No Rust or Visual Studio Build Tools are required to install a published release
    & (Join-Path $dir "scripts\install.ps1") -SourceDir $dir -Enforce -Start -EnableSafeDns
    ```
 
-   > **Optional hardening:** Append `-Harden` to the last line only after verifying a standard install works cleanly on that PC (read **Emergency Recovery** first). Because the binaries are unsigned, Windows SmartScreen may prompt you.
+   > **Optional hardening:** Append `-Harden` to the last line only after verifying a standard install works cleanly on that PC (read **Emergency Recovery** first). Because the binaries are unsigned, Windows SmartScreen may prompt you. Note: GitHub release zips omit large gitignored assets (including `subtitles/it_en_lexicon.sqlite` and ONNX models); run `scripts\restore_assets.ps1` after installing `rclone` to restore them automatically (or pass `-SkipRestoreAssets` to skip).
 
 ## Adult-Filtering DNS Layer (`-EnableSafeDns`)
 
@@ -291,9 +291,15 @@ Preview actions first without changing anything by adding `-DryRun`.
 
 ## Building From Source
 
-Requires Rust (`x86_64-pc-windows-msvc`) and Visual Studio 2022 Build Tools (**Desktop development with C++** + Windows 11 SDK).
+Requires Rust (`x86_64-pc-windows-msvc`) and Visual Studio 2022 Build Tools (**Desktop development with C++** + Windows 11 SDK):
 
-Run from **Developer Command Prompt for VS 2022** (so `link.exe` is on `PATH`):
+```powershell
+winget install --id Rustlang.Rustup -e
+rustup default stable-x86_64-pc-windows-msvc
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Run from **Developer Command Prompt for VS 2022** (so `link.exe` / `cl.exe` are on `PATH`):
 
 ```cmd
 cargo test --workspace
@@ -307,6 +313,37 @@ Safe local testing without modifying your real `hosts` file, DNS, or `HKLM`:
 .\scripts\install.ps1 -DryRun -Enforce -Start -EnableSafeDns -Harden
 .\target\release\guard-service.exe --console --data-dir .\dev-data
 ```
+
+## Fresh-PC Restore & Cloud Backups (`rclone`)
+
+Large gitignored ML models, `onnxruntime.dll`, quote audio, artworks, STT models, and `subtitles/it_en_lexicon.sqlite` (`desktop-guardian-assets.zip` + `.manifest.json`) are backed up separately from git history (`desktop-guardian-repo.bundle` + `.repo-meta.json`) to `gdrive:GuardianAssets` (primary) and `onedrive:GuardianAssets` (latest-only overwrite). See [RESTORE_FROM_ZERO.md](RESTORE_FROM_ZERO.md) for the complete checklist.
+
+1. **Install `rclone` & restore encrypted remote config (one time per PC):**
+   ```powershell
+   winget install --id Rclone.Rclone -e
+   # Download rclone.conf.enc + restore_rclone_conf.ps1 from Google Drive / OneDrive (GuardianAssets)
+   powershell -ExecutionPolicy Bypass -File .\restore_rclone_conf.ps1
+   ```
+2. **Get the code** (clone from GitHub, or restore from `desktop-guardian-repo.bundle`):
+   ```powershell
+   git clone https://github.com/SuperFunnyShark1/Desktop-Guardian.git
+   # Offline / bundle alternative:
+   # rclone copyto gdrive:GuardianAssets/desktop-guardian-repo.bundle .\desktop-guardian-repo.bundle
+   # git clone .\desktop-guardian-repo.bundle Desktop-Guardian
+   ```
+3. **Restore assets & install:** Double-click `install.bat` (auto-calls `scripts\restore_assets.ps1` if assets are missing; pass `-SkipRestoreAssets` to skip). Remaining manual steps: approve the **UAC prompt**, and load `C:\Program Files\Desktop Guardian\extension\chromium` once via **Load unpacked** in Chromium browsers for Italian Subtitles.
+
+**Day-to-day backup commands** (configured via gitignored `backup_config.json`, copied from `backup_config.example.json`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\pack_assets.ps1          # pack + upload changed assets (flags: -DryRun, -Force, -SkipUpload)
+powershell -ExecutionPolicy Bypass -File .\scripts\restore_assets.ps1       # verify or restore assets (flags: -DryRun, -Force)
+powershell -ExecutionPolicy Bypass -File .\scripts\backup_repo.ps1          # create & upload git bundle (flags: -DryRun, -Force, -SkipUpload)
+powershell -ExecutionPolicy Bypass -File .\scripts\install_backup_hook.ps1  # optional non-fatal post-commit hook (-Uninstall to remove)
+powershell -ExecutionPolicy Bypass -File .\scripts\backup_rclone_conf.ps1   # encrypt & upload rclone.conf.enc (interactive passphrase prompt)
+```
+
+Asset-building Python scripts (`scripts\build_quote_audio.py`, `scripts\fetch_artworks.py`, `scripts\fetch_stt_models.py`, `catguard_pipeline\scripts\export_opus_mt.py`, `scripts\build_it_en_lexicon.py`) invoke `pack_assets.ps1` automatically on success unless `--no-pack` is passed (skipped during `--verify` / `--sample-only` / `--limit`).
 
 ## Security Notes & Emergency Recovery
 

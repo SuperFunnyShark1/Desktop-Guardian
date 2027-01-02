@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.request
@@ -429,9 +430,28 @@ def verify_db() -> bool:
     return True
 
 
+def maybe_pack_assets(no_pack: bool) -> None:
+    if no_pack:
+        return
+    pack_script = REPO_ROOT / "scripts" / "pack_assets.ps1"
+    if not pack_script.is_file():
+        return
+    print("\nUpdating cloud asset backup via pack_assets.ps1 (pass --no-pack to skip)...", flush=True)
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(pack_script)],
+            check=False,
+        )
+        if res.returncode != 0:
+            print(f"WARNING: pack_assets.ps1 exited with code {res.returncode} (non-fatal).", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: Could not invoke pack_assets.ps1 (non-fatal): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build compact offline IT->EN SQLite lexicon")
     parser.add_argument("--verify", action="store_true", help="Verify existing DB and print sample lookups")
+    parser.add_argument("--no-pack", action="store_true", help="Skip automatic pack_assets.ps1 cloud backup hook.")
     args = parser.parse_args()
 
     if args.verify:
@@ -439,7 +459,10 @@ def main() -> int:
 
     gz = download_kaikki()
     build_sqlite(gz)
-    return 0 if verify_db() else 1
+    ok = verify_db()
+    if ok:
+        maybe_pack_assets(args.no_pack)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
